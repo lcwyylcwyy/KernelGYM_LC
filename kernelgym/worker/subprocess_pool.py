@@ -25,7 +25,61 @@ from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
 from datetime import datetime
 
+from kernelgym.worker.memory_admission import memory_admission
+
+try:
+    from kernelgym.worker.process_tree import stop_process as _stop_process
+except Exception:  # cleanup helper must never be able to break the profiler
+    def _stop_process(process, term_timeout: float = 3.0) -> None:
+        process.terminate()
+        process.join(timeout=term_timeout)
+        if process.is_alive():
+            process.kill()
+            process.join()
+
 logger = logging.getLogger("kernelgym.subprocess_pool")
+
+_IDLE_BYTES = 2_000_000_000
+_CLEANUP_TIMEOUT = 12
+
+
+def _process_gpu_bytes(uuid: str) -> int:
+    """Only the compute context of this PID on the service's single pinned GPU."""
+    import pynvml as nv
+    if not uuid.startswith("GPU-") or "," in uuid:
+        raise ValueError("expected a single physical GPU UUID")
+    nv.nvmlInit()
+    try:
+        handle = nv.nvmlDeviceGetHandleByUUID(uuid)
+        rows = [x.usedGpuMemory for x in nv.nvmlDeviceGetComputeRunningProcesses(handle)
+                if x.pid == os.getpid()]
+        if len(rows) != 1 or not isinstance(rows[0], int) or not 0 < rows[0] < (1 << 60):
+            raise ValueError("missing or invalid NVML process measurement")
+        return rows[0]
+    finally:
+        nv.nvmlShutdown()
+
+
+class WorkerPoolUnavailableError(RuntimeError):
+    """No usable subprocess is available; this is not a candidate failure."""
+
+
+def _has_fatal_cuda_result(result: Dict[str, Any]) -> bool:
+    payload = result.get("result") or {}
+    if not isinstance(payload, dict):
+        payload = {
+            "error_message": getattr(payload, "error_message", None),
+            "metadata": getattr(payload, "metadata", None),
+        }
+    metadata = payload.get("metadata") or {}
+    detail = " ".join(str(value or "") for value in (
+        result.get("error_message"), payload.get("error_message"),
+        metadata.get("runtime_error"), metadata.get("error"),
+    )).lower()
+    return any(marker in detail for marker in (
+        "illegal memory access", "device-side assert", "misaligned address",
+        "unspecified launch failure", "operation not supported on global/shared address space",
+    ))
 
 
 def _aggressive_gpu_cleanup(device_id: int):
@@ -166,11 +220,15 @@ class PersistentWorker:
             else:
                 raise RuntimeError(f"Worker failed to initialize: {init_msg}")
         except queue.Empty:
-            self.process.terminate()
-            self.process.join(timeout=5)
+            _stop_process(self.process, 5)
             raise RuntimeError(
                 f"[{self.worker_id}] Worker initialization timeout (>120s)"
             )
+        except BaseException:
+            if self.process.is_alive():
+                _stop_process(self.process, 3)
+            self.process.join(timeout=1)
+            raise
 
     def execute_task(self, task_data: Dict[str, Any], timeout: int = 60) -> Dict[str, Any]:
         """
@@ -200,8 +258,25 @@ class PersistentWorker:
 
         # 等待结果
         try:
-            result = self.result_queue.get(timeout=timeout)
+            # The first message finishes grading. No cleanup/measurement in this deadline.
+            result = mp.reduction.ForkingPickler.loads(self.result_queue.get(timeout=timeout))
             exec_time = time.time() - start_time
+
+            if not result.get("worker_exiting"):
+                # Do not lease this child again until its post-cleanup receipt arrives.
+                try:
+                    used, error = self.result_queue.get(timeout=_CLEANUP_TIMEOUT)
+                    if error or type(used) is not int or not 0 < used < (1 << 60):
+                        raise ValueError(error or "invalid memory receipt")
+                except Exception as exc:
+                    self.is_alive_flag = False
+                    logger.warning("[%s] retire_after_grade pid=%s GB=unknown read_failed=%r",
+                                   self.worker_id, self.process.pid, exc)
+                else:
+                    if used > _IDLE_BYTES:
+                        self.is_alive_flag = False
+                        logger.warning("[%s] retire_after_grade pid=%s GB=%.6f bytes=%d",
+                                       self.worker_id, self.process.pid, used / 1e9, used)
 
             # 检查 worker 是否报告 CUDA error 并准备退出
             if result.get("worker_exiting") is True:
@@ -211,6 +286,11 @@ class PersistentWorker:
                 )
                 self.is_alive_flag = False
                 # 标记进程将要退出，主进程会重启
+
+            # Correctness checking can catch a CUDA fault and return it inside
+            # a normal evaluation result.  Do not reuse that CUDA context.
+            if _has_fatal_cuda_result(result):
+                self.is_alive_flag = False
 
             # 更新统计
             self.tasks_processed += 1
@@ -235,6 +315,14 @@ class PersistentWorker:
             )
             # 标记 worker 为不可用（可能卡死了）
             self.is_alive_flag = False
+            # The worker is stuck (typically in a runaway ptxas compile). Kill it together with its
+            # descendants now; terminating only the Python process orphans ptxas.
+            if (os.environ.get("KERNELGYM_KILL_ON_TIMEOUT", "1") != "0"
+                    and self.process and self.process.is_alive()):
+                try:
+                    _stop_process(self.process, 3)
+                except Exception:  # noqa: BLE001 - cleanup is best effort
+                    logger.exception(f"[{self.worker_id}] failed to stop timed-out worker")
             raise TimeoutError(
                 f"[{self.worker_id}] Task {task_data.get('task_id', 'unknown')} "
                 f"timeout after {timeout}s"
@@ -262,19 +350,13 @@ class PersistentWorker:
 
                 # 如果还没结束，强制终止
                 if self.process.is_alive():
-                    logger.warning(f"[{self.worker_id}] Force terminating worker")
-                    self.process.terminate()
-                    self.process.join(timeout=3)
-
-                    if self.process.is_alive():
-                        logger.error(f"[{self.worker_id}] Force killing worker")
-                        self.process.kill()
-                        self.process.join()
+                    logger.warning(f"[{self.worker_id}] Force terminating worker (and its descendants)")
+                    _stop_process(self.process, 3)
 
         except Exception as e:
             logger.error(f"[{self.worker_id}] Error during shutdown: {e}")
             if self.process and self.process.is_alive():
-                self.process.kill()
+                _stop_process(self.process, 1)
 
         self.is_alive_flag = False
         logger.info(
@@ -392,10 +474,10 @@ class SubprocessWorkerPool:
             worker = await self._get_idle_worker(timeout=timeout)
 
             if worker is None:
-                # 所有 workers 都忙，等待一下再试
-                await asyncio.sleep(0.5)
-                retry_count += 1
-                continue
+                raise WorkerPoolUnavailableError(
+                    f"[GPU {self.device_id}] queue timeout: no idle subprocess "
+                    f"available after {timeout}s"
+                )
 
             try:
                 # 执行任务（在线程池中执行，避免阻塞 asyncio）
@@ -412,12 +494,26 @@ class SubprocessWorkerPool:
 
                 # 检查 worker 是否需要重启
                 if not worker.is_alive():
-                    logger.warning(
-                        f"[{worker.worker_id}] Worker needs restart after task"
-                    )
-                    await self._restart_worker(worker)
+                    # The verdict is committed. Recovery must not enter the task retry loop.
+                    try:
+                        await self._restart_worker(worker)
+                    except Exception:
+                        logger.exception("Post-result replacement failed for %s", worker.worker_id)
+                        worker.is_alive_flag = False
+                        if worker.process and worker.process.is_alive():
+                            try:
+                                _stop_process(worker.process, 3)
+                            except Exception:
+                                logger.exception("Worker retirement failed: %s", worker.worker_id)
 
                 return result
+
+            except asyncio.CancelledError:
+                # The executor thread may still be using this subprocess.
+                # Retire it before the lease can be returned to another task.
+                worker.is_alive_flag = False
+                await self._restart_worker(worker)
+                raise
 
             except (RuntimeError, TimeoutError) as e:
                 # Worker 可能已死亡或超时
@@ -473,30 +569,41 @@ class SubprocessWorkerPool:
 
         如果所有 workers 都忙，会等待直到有 worker 空闲
         """
-        start_time = time.time()
+        start_time = time.monotonic()
 
-        while time.time() - start_time < timeout:
+        while time.monotonic() - start_time < timeout:
             async with self.lock:
-                # 清理已死亡的 workers
-                self.idle_workers = [w for w in self.idle_workers if w.is_alive()]
+                # A child can exit after its last result was returned.  Remove
+                # it from every unleased inventory, not only the idle list.
+                stale = [w for w in self.workers
+                         if w not in self.busy_workers and not w.is_alive()]
+                for worker in stale:
+                    self.workers.remove(worker)
+                    try:
+                        worker.shutdown(timeout=1)
+                    except Exception as error:
+                        logger.warning("Retiring dead worker %s: %s", worker.worker_id, error)
+                self.idle_workers = [w for w in self.idle_workers
+                                     if w in self.workers and w not in self.busy_workers
+                                     and w.is_alive()]
 
-                # Emergency recovery: if pool has no workers at all, try to create one
-                if not self.workers and not self.idle_workers and not self.busy_workers:
+                if not self.idle_workers and len(self.workers) < self.pool_size:
                     logger.warning(
-                        f"[GPU {self.device_id}] Pool has no workers! Attempting emergency recovery..."
+                        f"[GPU {self.device_id}] Pool is below capacity; replacing a missing worker"
                     )
                     try:
-                        # Wait a bit for GPU resources to be released
-                        await asyncio.sleep(3.0)
-
+                        names = {w.worker_id for w in self.workers}
+                        index = next(i for i in range(self.pool_size)
+                                     if f"{self.worker_prefix}_{self.device_id}_{i}" not in names)
                         emergency_worker = PersistentWorker(
-                            f"worker_gpu_{self.device_id}_pool_{self.device_id}_emergency",
+                            f"{self.worker_prefix}_{self.device_id}_{index}",
                             self.device_id,
                             f"(emergency recovery)",
                             max_tasks_per_worker=self.max_tasks_per_worker
                         )
                         self.workers.append(emergency_worker)
                         self.idle_workers.append(emergency_worker)
+                        self.total_workers_restarted += 1
                         logger.info(
                             f"[GPU {self.device_id}] Emergency worker created successfully"
                         )
@@ -504,6 +611,9 @@ class SubprocessWorkerPool:
                         logger.error(
                             f"[GPU {self.device_id}] Emergency recovery failed: {e}"
                         )
+                        raise WorkerPoolUnavailableError(
+                            f"[GPU {self.device_id}] subprocess pool recovery failed: {e}"
+                        ) from e
 
                 if self.idle_workers:
                     worker = self.idle_workers.pop(0)
@@ -526,7 +636,7 @@ class SubprocessWorkerPool:
                 self.busy_workers.remove(worker)
 
             # 只有存活的 worker 才归还到 idle pool
-            if worker.is_alive():
+            if worker in self.workers and worker.is_alive():
                 if worker not in self.idle_workers:
                     self.idle_workers.append(worker)
 
@@ -541,6 +651,8 @@ class SubprocessWorkerPool:
         4. 添加到 idle pool
         """
         async with self.lock:
+            if worker not in self.workers:
+                return
             logger.info(
                 f"[{worker.worker_id}] Restarting worker "
                 f"(processed {worker.tasks_processed} tasks)"
@@ -551,6 +663,10 @@ class SubprocessWorkerPool:
                 worker.shutdown(timeout=5)
             except Exception as e:
                 logger.error(f"[{worker.worker_id}] Error shutting down: {e}")
+            if worker.process and worker.process.is_alive():
+                _stop_process(worker.process, 3)
+                if worker.process.is_alive():
+                    raise RuntimeError("old child did not exit")
 
             # 从列表中移除
             if worker in self.workers:
@@ -562,7 +678,7 @@ class SubprocessWorkerPool:
 
             # 等待一小段时间让GPU资源完全释放
             # 在高负载情况下，立即重启可能导致CUDA初始化缓慢或超时
-            time.sleep(2.0)
+            time.sleep(0.5)
 
             # 创建新 worker（保持相同的 ID）
             try:
@@ -652,6 +768,8 @@ def _persistent_worker_loop(
         # 第1步：一次性初始化（只执行一次！）
         # ====================================================================
 
+        # The backend replaces CUDA_VISIBLE_DEVICES with a logical ordinal.
+        gpu_uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
         # Import 依赖
         import torch
         import torch.cuda
@@ -693,6 +811,7 @@ def _persistent_worker_loop(
         tasks_processed = 0
 
         while True:
+            task_data = None
             try:
                 # 获取任务
                 task_data = task_queue.get()
@@ -702,99 +821,52 @@ def _persistent_worker_loop(
                     print(f"[{worker_id}] Received SHUTDOWN command", file=sys.stderr)
                     break
 
-                # 执行任务
-                task_start = time.time()
                 result = _execute_task_in_worker(
-                    task_data,
-                    device,
-                    toolkit_cache,
-                    backend_cache,
-                    get_toolkit,
-                    get_backend,
+                    task_data, device, toolkit_cache, backend_cache, get_toolkit, get_backend,
                 )
-                task_time = time.time() - task_start
-
-                # 返回结果
-                result_queue.put(result)
-
                 tasks_processed += 1
-
-                # GPU 内存清理（每次任务后）
-                try:
-                    # 强制清理显存
-                    _aggressive_gpu_cleanup(device_id)
-                except Exception as cleanup_error:
-                    print(
-                        f"[{worker_id}] GPU cleanup warning: {cleanup_error}",
-                        file=sys.stderr
-                    )
-
             except Exception as task_error:
-                # 任务执行失败
                 error_type = type(task_error).__name__
                 error_message = str(task_error)
-
-                # **关键：检查是否是 CUDA error**
-                is_cuda_error = (
-                    "CUDA" in error_type or
-                    "CUDA" in error_message or
-                    "cuda" in error_message.lower() or
-                    error_type in ["RuntimeError", "CudaError"]
-                )
+                is_cuda_error = ("CUDA" in error_type or "cuda" in error_message.lower()
+                                 or error_type in ("RuntimeError", "CudaError"))
                 is_profiler_error = "PROFILER_NO_CUDA_EVENTS" in error_message
+                result = dict(success=False, error_type=error_type,
+                              error_message=error_message, traceback=traceback.format_exc(),
+                              worker_exiting=is_cuda_error or is_profiler_error,
+                              cuda_error=is_cuda_error)
+                if result["worker_exiting"]:
+                    result["profiling_error"] = is_profiler_error
+                print(f"[{worker_id}] Task error: {error_type}: {error_message}", file=sys.stderr)
+                del error_type, error_message
 
-                if is_cuda_error or is_profiler_error:
-                    # CUDA error / profiler dropout！准备退出
-                    print(
-                        f"[{worker_id}] CUDA/profiler error detected! Worker will exit. "
-                        f"Error: {error_type}: {error_message}",
-                        file=sys.stderr
-                    )
-
-                    # 返回错误结果，并标记 worker 将退出
-                    result_queue.put({
-                        "success": False,
-                        "error_type": error_type,
-                        "error_message": error_message,
-                        "traceback": traceback.format_exc(),
-                        "worker_exiting": True,  # 关键标记！
-                        "cuda_error": is_cuda_error,
-                        "profiling_error": is_profiler_error
-                    })
-
-                    # **关键：CUDA error 退出前强制清理显存**
-                    print(f"[{worker_id}] Performing aggressive GPU cleanup before exit...", file=sys.stderr)
-                    try:
-                        _aggressive_gpu_cleanup(device_id)
-                        print(f"[{worker_id}] GPU cleanup completed", file=sys.stderr)
-                    except Exception as cleanup_err:
-                        print(f"[{worker_id}] GPU cleanup failed (expected after CUDA error): {cleanup_err}", file=sys.stderr)
-
-                    # 尝试最终同步（可能失败，但尝试一下）
-                    try:
-                        torch.cuda.synchronize()
-                        print(f"[{worker_id}] Final CUDA sync before exit", file=sys.stderr)
-                    except:
-                        pass
-
-                    # 立即退出循环
-                    break
-
-                else:
-                    # 非 CUDA error，返回错误但继续运行
-                    print(
-                        f"[{worker_id}] Task error (non-CUDA): {error_type}: {error_message}",
-                        file=sys.stderr
-                    )
-
-                    result_queue.put({
-                        "success": False,
-                        "error_type": error_type,
-                        "error_message": error_message,
-                        "traceback": traceback.format_exc(),
-                        "worker_exiting": False,
-                        "cuda_error": False
-                    })
+            # Freeze the payload synchronously. Queue's feeder must not keep the
+            # result graph alive during collection. Never send a second verdict.
+            exiting = result["worker_exiting"]
+            try:
+                wire = bytes(mp.reduction.ForkingPickler.dumps(result))
+            except Exception:
+                # Never leak an INIT_FAILED dict into the post-startup bytes
+                # channel. Do not format a possibly hostile payload/exception.
+                import pickle
+                exiting = True
+                wire = pickle.dumps(dict(success=False, worker_exiting=True,
+                    error_type="ResultSerializationError", cuda_error=False,
+                    error_message="Unable to serialize grading result", traceback=""))
+            result_queue.put(wire)
+            del wire
+            del result, task_data
+            if exiting:
+                break  # final cleanup below, never leased again
+            try:
+                _aggressive_gpu_cleanup(device_id)
+                used = _process_gpu_bytes(gpu_uuid)
+            except Exception as exc:
+                result_queue.put((None, type(exc).__name__ + ": " + str(exc)[:180]))
+                break
+            result_queue.put((used, None))
+            if used > _IDLE_BYTES:
+                break
 
         # 正常退出 - 清理显存
         print(
@@ -889,7 +961,22 @@ def _execute_task_in_worker(
 
         toolkit = toolkit_cache[toolkit_name]
         backend = backend_cache[backend_adapter]
-        result = toolkit.evaluate(task_data, backend=backend)
+
+        # Keep deterministic, CPU-only source validation/compilation out of the
+        # GPU admission lease.  Toolkits without a preparation hook retain the
+        # original behavior.
+        prepared = None
+        prepare_task = getattr(toolkit, "prepare_task", None)
+        if callable(prepare_task):
+            prepare_started = time.monotonic()
+            prepared = prepare_task(task_data, backend=backend)
+            print(
+                f"[{task_data.get('task_id', 'unknown')}] CPU preparation "
+                f"completed in {time.monotonic() - prepare_started:.3f}s",
+                file=sys.stderr,
+            )
+        with memory_admission(task_data):
+            result = toolkit.evaluate(task_data, backend=backend, prepared=prepared)
 
         if isinstance(result, dict):
             status = result.get("status")

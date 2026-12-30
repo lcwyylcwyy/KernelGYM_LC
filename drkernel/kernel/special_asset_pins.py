@@ -1,0 +1,1 @@
+ASSETS = {'review_plus.json': '87cd10e8fedda1ac0d7ee7a0929e139f8480acdb5e110e8885bc05b2c9929502', 'review_plus.parquet': '3774abcad9f1b93185ee65427a85621ace37414afa5f06f11a5ae4fffb0bd07c', 'special.json': '99b08be1d6531edfdf9a17dfda410954f6e189a36fdf4a8d686950012969e86c', 'special.parquet': '9175c1cc9d683f4aee6c9bc4a6e0d61cf7e31ae1689ef970fba3d2e4f5cef666'}

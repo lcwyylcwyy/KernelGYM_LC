@@ -76,6 +76,8 @@ class AlgoConfig(BaseConfig):
         filter_groups (Optional[FilterGroupsConfig]): Filter groups configuration, used in DAPO and Entropy.
         batch_std (bool): Enable intelligent batch standardization (sequence vs token level).
         use_multi_prompt_mvu (bool): Multi-prompt Minimum Variance Unbiased (MVU) weighting.
+        clamp_non_success_positive_advantages (bool): Prevent unsuccessful rollouts from
+            receiving a positive policy-gradient advantage.
         adv_by_last_turn(bool): Only use the last turn's data for advantage calculation
         use_final_reward(bool): Restrict reward assignment to the last turn (ignore intermediate rewards)
         rollout_is_threshold (Optional[float]): Upper threshold for IS weights. null = disabled,
@@ -109,6 +111,7 @@ class AlgoConfig(BaseConfig):
     # Variance reduction techniques
     batch_std: bool = False  # Enable intelligent batch standardization (sequence vs token level)
     use_multi_prompt_mvu: bool = False  # Multi-prompt Minimum Variance Unbiased (MVU) weighting
+    clamp_non_success_positive_advantages: bool = False
 
     # Advantage estimation configuration
     adv_by_last_turn: bool = True  # Only use the last turn's data for advantage calculation

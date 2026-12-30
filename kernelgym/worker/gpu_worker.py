@@ -24,7 +24,7 @@ from kernelgym.utils.error_classifier import classify_error
 from aiohttp import ClientConnectorError, ClientResponseError
 
 # Import Worker Pool for persistent subprocess workers
-from kernelgym.worker.subprocess_pool import SubprocessWorkerPool
+from kernelgym.worker.subprocess_pool import SubprocessWorkerPool, WorkerPoolUnavailableError
 
 logger = logging.getLogger("kernelgym.worker")
 
@@ -385,8 +385,16 @@ class GPUWorker:
                 self._track_cuda_error()
                 logger.info(f"[SUBPROCESS-ISOLATION] CUDA error contained in subprocess for task {task_id}, worker continues normally")
             
-            error_code = classify_error(str(e), "runtime")
-            failed_result = self._build_failed_result(task_data, error_message, error_code)
+            infrastructure_failure = isinstance(e, WorkerPoolUnavailableError)
+            if infrastructure_failure:
+                # Existing reward clients recognize explicit HTTP-service failures
+                # with no candidate error code, even without a client restart.
+                error_message = f"503 Service Unavailable: {error_message}"
+            error_code = None if infrastructure_failure else classify_error(str(e), "runtime")
+            failed_result = self._build_failed_result(
+                task_data, error_message, error_code,
+                infrastructure_failure=infrastructure_failure,
+            )
             await self.task_manager.complete_task(task_id, failed_result)
             
             # Update statistics
@@ -434,6 +442,7 @@ class GPUWorker:
         task_data: Dict[str, Any],
         error_message: str,
         error_code: Any,
+        infrastructure_failure: bool = False,
     ) -> Dict[str, Any]:
         from kernelgym.schema import (
             EvaluationResult,
@@ -446,6 +455,8 @@ class GPUWorker:
         task_type = task_data.get("task_type", "evaluation")
 
         metadata = {"error": error_message}
+        if infrastructure_failure:
+            metadata.update(infrastructure_failure=True, failure_stage="worker_pool")
 
         if task_type == "reference_timing":
             result = ReferenceTimingResult(

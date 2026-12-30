@@ -58,6 +58,14 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _should_calculate_entropy(
+    entropy_coeff: float,
+    entropy_clip_rate: float,
+    compute_entropy_diagnostics: bool = False,
+) -> bool:
+    return entropy_coeff != 0 or entropy_clip_rate > 0 or compute_entropy_diagnostics
+
+
 class CodeDataParallelPPOActor(BasePPOActor):
 
     def __init__(self, config: ActorConfig, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None):
@@ -68,8 +76,25 @@ class CodeDataParallelPPOActor(BasePPOActor):
         role = "Ref" if actor_optimizer is None else "Actor"
 
         self.use_remove_padding = self.config.get("use_remove_padding", False)
+        model_config = getattr(actor_module, "config", None)
+        # Qwen3.5 GatedDeltaNet layers are recurrent + causal-conv. A packed row
+        # without cu_seqlens leaks state from sample k into sample k+1 (the HF
+        # fallback treats the whole row as one sequence). Use the same model-type
+        # table as apply_qwen3_5_packed_patch (incl. "qwen3_5_text", the type of
+        # text-only Qwen3.5 checkpoints) and detect GDN layers structurally so a
+        # new model_type string cannot silently disable boundaries again.
+        from verl_patch.monkey_patch.qwen3_5_packed import requires_packed_cu_seqlens
+
+        self.pass_packed_cu_seqlens = requires_packed_cu_seqlens(actor_module)
         if torch.distributed.get_rank() == 0:
             print(f"{role} use_remove_padding={self.use_remove_padding}")
+            if self.pass_packed_cu_seqlens:
+                print(
+                    f"{role} Qwen3.5 packed sequence boundaries enabled "
+                    f"(model_type={getattr(model_config, 'model_type', None)})"
+                )
+            elif self.use_remove_padding:
+                print(f"{role} packed sequence boundaries NOT passed (model_type={getattr(model_config, 'model_type', None)})")
         self.use_fused_kernels = self.config.get("use_fused_kernels", False)
         if torch.distributed.get_rank() == 0:
             print(f"{role} use_fused_kernels={self.use_fused_kernels}")
@@ -198,6 +223,15 @@ class CodeDataParallelPPOActor(BasePPOActor):
                 if self.use_fused_kernels:
                     extra_args["temperature"] = temperature
                     extra_args["return_dict"] = True
+                if self.pass_packed_cu_seqlens:
+                    model_cu_seqlens = cu_seqlens.to(device=input_ids_rmpad.device, dtype=torch.long)
+                    if self.use_ulysses_sp and pad_size:
+                        padded_total = int(model_cu_seqlens[-1].item()) + int(pad_size)
+                        model_cu_seqlens = torch.cat(
+                            (model_cu_seqlens, model_cu_seqlens.new_tensor([padded_total]))
+                        )
+                    extra_args["cu_seqlens"] = model_cu_seqlens
+                    extra_args["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
 
                 output = self.actor_module(
                     input_ids=input_ids_rmpad,
@@ -477,6 +511,16 @@ class CodeDataParallelPPOActor(BasePPOActor):
         if self.config.use_kl_loss:
             select_keys.append('ref_log_prob')
 
+        format_coefficient = float(data.meta_info.get('format_aux_coefficient', 0.0))
+        format_teacher_count = int(data.meta_info.get('format_teacher_count', 0))
+        if format_coefficient:
+            from kernel.format_auxiliary import TEACHER_KEYS
+            if (torch.distributed.get_world_size() != 1
+                    or self.ulysses_sequence_parallel_size != 1
+                    or self.config.ppo_epochs != 1):
+                raise ValueError('Format auxiliary requires DP=TP=SP=1 and one PPO epoch')
+            select_keys.extend(TEACHER_KEYS)
+
         # In bypass mode, include rollout_log_probs for IS/RS computation
         # In pure rollout correction mode, we MUST have rollout_log_probs
         if (bypass_mode or use_pure_rollout_correction) and 'rollout_log_probs' in data.batch.keys():
@@ -500,6 +544,8 @@ class CodeDataParallelPPOActor(BasePPOActor):
             dataloader = batch.split(self.config.ppo_mini_batch_size)
 
         metrics = {}
+        if format_coefficient and len(dataloader) != 1:
+            raise ValueError('Format auxiliary requires a single retained PPO mini-batch')
         for epoch in range(self.config.ppo_epochs):
             for batch_idx, data in enumerate(dataloader):
                 # split batch into micro_batches
@@ -555,9 +601,17 @@ class CodeDataParallelPPOActor(BasePPOActor):
                     loss_scale_factor = self.config.get('loss_scale_factor', 1.0)
                     extreme_risk_prob_threshold = self.config.get('extreme_risk_prob_threshold', None)
 
+                    calculate_entropy = _should_calculate_entropy(
+                        entropy_coeff,
+                        entropy_clip_rate,
+                        self.config.get('compute_update_entropy', False),
+                    )
+
                     # all return: (bsz, response_length)
                     entropy, log_prob, _ = self._forward_micro_batch(
-                        micro_batch=data, temperature=temperature, calculate_entropy=True
+                        micro_batch=data,
+                        temperature=temperature,
+                        calculate_entropy=calculate_entropy,
                     )
 
                     # Choose loss computation based on mode
@@ -616,19 +670,21 @@ class CodeDataParallelPPOActor(BasePPOActor):
 
                     # Extract main loss
                     pg_loss = policy_output.loss
-                    # compute entropy loss using the same aggregation mode
-                    entropy_loss = core_algos.agg_loss(
-                        loss_mat=entropy,
-                        loss_mask=response_mask,
-                        loss_agg_mode=loss_agg_mode,
-                        scale_factor=loss_scale_factor,
-                    )
+                    if calculate_entropy:
+                        entropy_loss = core_algos.agg_loss(
+                            loss_mat=entropy,
+                            loss_mask=response_mask,
+                            loss_agg_mode=loss_agg_mode,
+                            scale_factor=loss_scale_factor,
+                        )
+                        avg_entropy = verl_F.masked_mean(entropy.detach(), response_mask)
+                    else:
+                        entropy_loss = None
+                        avg_entropy = None
 
-                    # For metrics, compute average entropy for interpretability
-                    avg_entropy = verl_F.masked_mean(entropy.detach(), response_mask)
-
-                    # compute policy loss
-                    policy_loss = pg_loss - entropy_loss * entropy_coeff
+                    policy_loss = pg_loss
+                    if entropy_coeff != 0:
+                        policy_loss = policy_loss - entropy_loss * entropy_coeff
 
                     if self.config.use_kl_loss:
                         ref_log_prob = data['ref_log_prob']
@@ -660,18 +716,45 @@ class CodeDataParallelPPOActor(BasePPOActor):
                         loss = policy_loss / self.gradient_accumulation
                     loss.backward()
 
+                    if format_coefficient and format_teacher_count:
+                        from kernel.format_auxiliary import format_ce_loss, teacher_micro_batch
+
+                        teacher_data = teacher_micro_batch(data)
+                        if teacher_data is not None:
+                            # The RL backward is finished before this independent
+                            # teacher forward; no PPO ratios for synthetic targets.
+                            _, teacher_log_prob, _ = self._forward_micro_batch(
+                                micro_batch=teacher_data,
+                                temperature=1.0,
+                                calculate_entropy=False,
+                            )
+                            format_loss = format_ce_loss(
+                                teacher_log_prob, teacher_data['response_mask'],
+                                coefficient=format_coefficient,
+                                selected_sequences=format_teacher_count,
+                            )
+                            format_loss.backward()
+                            append_to_dict(metrics, {
+                                'actor/format_aux_loss_contribution': format_loss.detach().item(),
+                                'actor/format_aux_coefficient': format_coefficient,
+                            })
+
                     # Collect all actor metrics using unified system
                     actor_metrics = policy_output.to_scalars(prefix='actor/')
 
-                    # Add entropy metrics
                     actor_metrics.update(
                         {
-                            'actor/avg_entropy': avg_entropy.item(),
-                            'actor/entropy_loss': entropy_loss.detach().item(),
                             'actor/entropy_coeff': entropy_coeff,
                             'actor/policy_loss': policy_loss.detach().item(),
                         }
                     )
+                    if calculate_entropy:
+                        actor_metrics.update(
+                            {
+                                'actor/avg_entropy': avg_entropy.item(),
+                                'actor/entropy_loss': entropy_loss.detach().item(),
+                            }
+                        )
                     append_to_dict(metrics, actor_metrics)
 
                 grad_norm = self._optimizer_step()

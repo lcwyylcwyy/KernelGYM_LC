@@ -1,0 +1,44 @@
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index 8291a0e2b1e70072528f3753a775fc1ce6840cf2..42f966f9408090a5bb230601dcac78a3cbe42caa 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -797,6 +797,10 @@ class RayPPOTrainer:
+         dataloader_state_dict = self.train_dataloader.state_dict()
+         torch.save(dataloader_state_dict, dataloader_local_path)
+ 
++        # BN storage coordinator publishes the public tracker only after verification.
++        from kernel.small_policy import RUN as slot_root
++        if os.path.normpath(self.config.trainer.default_local_dir) == str(slot_root / 'checkpoints'):
++            return
+         # latest checkpointed iteration tracker (for atomic usage)
+         local_latest_checkpointed_iteration = os.path.join(
+             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
+diff --git a/verl/utils/fsdp_utils.py b/verl/utils/fsdp_utils.py
+index 4795a99eeaa761ad1bc394e1cafef2e97173e8a9..756a213b396992c663304a3f444402cd59ddfc2b 100644
+--- a/verl/utils/fsdp_utils.py
++++ b/verl/utils/fsdp_utils.py
+@@ -515,7 +515,7 @@ def apply_fsdp2(model, fsdp_kwargs, config):
+     if isinstance(fsdp_transformer_layer_cls_to_wrap, str):
+         fsdp_transformer_layer_cls_to_wrap = [fsdp_transformer_layer_cls_to_wrap]
+ 
+-    assert len(fsdp_transformer_layer_cls_to_wrap) > 0 and fsdp_transformer_layer_cls_to_wrap[0] is not None
++    assert fsdp_transformer_layer_cls_to_wrap and None not in fsdp_transformer_layer_cls_to_wrap
+ 
+     modules = []
+     for name, module in model.named_modules():
+diff --git a/verl/utils/vllm/utils.py b/verl/utils/vllm/utils.py
+index acf24398077a8c8e8634f8ee9acad4847738a8e6..e4651d471e46e7cfc8c3d27037294f2206a401e7 100644
+--- a/verl/utils/vllm/utils.py
++++ b/verl/utils/vllm/utils.py
+@@ -15,7 +15,10 @@
+ 
+ from msgspec import field
+ from packaging import version as vs
+-from vllm.lora.models import LoRAModel
++try:
++    from vllm.lora.models import LoRAModel
++except ImportError:
++    from vllm.lora.lora_model import LoRAModel
+ from vllm.lora.request import LoRARequest
+ from vllm.lora.utils import get_adapter_absolute_path
+ from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager

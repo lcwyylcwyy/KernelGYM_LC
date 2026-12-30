@@ -23,6 +23,16 @@ import queue
 from typing import Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 
+try:
+    from kernelgym.worker.process_tree import stop_process as _stop_process
+except Exception:  # cleanup helper must never be able to break the profiler
+    def _stop_process(process, term_timeout: float = 3.0) -> None:
+        process.terminate()
+        process.join(timeout=term_timeout)
+        if process.is_alive():
+            process.kill()
+            process.join()
+
 logger = logging.getLogger("kernelgym.task_executor")
 
 
@@ -102,8 +112,7 @@ class IsolatedTaskExecutor:
             process.join(timeout=5)
             if process.is_alive():
                 logger.warning("Process did not terminate, forcing kill")
-                process.terminate()
-                process.join(timeout=2)
+                _stop_process(process, 2)
             
             total_time = time.time() - start_time
             
@@ -148,11 +157,7 @@ class IsolatedTaskExecutor:
             
         except queue.Empty:
             # 超时
-            process.terminate()
-            process.join(timeout=2)
-            if process.is_alive():
-                process.kill()
-                process.join()
+            _stop_process(process, 2)
             
             total_time = time.time() - start_time
             metrics = TaskExecutionMetrics(
@@ -169,11 +174,7 @@ class IsolatedTaskExecutor:
             
         except Exception as e:
             # 其他错误
-            process.terminate()
-            process.join(timeout=2)
-            if process.is_alive():
-                process.kill()
-                process.join()
+            _stop_process(process, 2)
             
             logger.error(f"Task execution failed: {e}")
             raise
@@ -181,10 +182,7 @@ class IsolatedTaskExecutor:
         finally:
             # 确保进程被清理
             if process.is_alive():
-                process.terminate()
-                process.join(timeout=2)
-                if process.is_alive():
-                    process.kill()
+                _stop_process(process, 2)
     
 
 # ============================================================================

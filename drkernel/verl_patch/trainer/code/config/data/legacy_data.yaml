@@ -132,6 +132,9 @@ prompt_oversampling_factor: 1.0
 # Sample-level: Generate extra samples for filtering (e.g., 1.5x means 50% extra samples)
 sample_oversampling_factor: 1.0
 
+# Exact number of samples to generate per prompt; overrides sample_oversampling_factor when set
+sample_oversampling_n: null
+
 # Sample selection strategy for filtering
 # Options: "uniform", "efficiency", "efficiency_stochastic"
 sample_selection_strategy: efficiency_stochastic

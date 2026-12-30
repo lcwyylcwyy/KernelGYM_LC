@@ -1,7 +1,11 @@
+import copy
+import hashlib
 import torch
-import time
 import threading
+from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+from torch.utils._python_dispatch import TorchDispatchMode
 
 def _call_inference_no_grad(run: Callable, *args, **kwargs):
     # 避免梯度与 Autocast 干扰检测
@@ -534,9 +538,691 @@ def detect_triton_usage_for_module(
     )
 
 
-# ============================ CUDA Detection ============================
+class TritonKernelAblationHook:
+    """Temporarily turn Triton launch entry points into recorded no-ops."""
 
-import threading
+    def __init__(self, protected_storage_ptrs: Optional[set[int]] = None):
+        self._orig_methods: List[Tuple[Any, str, Any]] = []
+        self._patched: set[Tuple[int, str]] = set()
+        self.captured: List[str] = []
+        self.protected_storage_ptrs = set(protected_storage_ptrs or ())
+        self.poisoned_tensor_count = 0
+
+    def _poison_unprotected_tensors(self, value: Any) -> None:
+        with torch.no_grad():
+            for tensor in _iter_tensors(value):
+                try:
+                    storage_ptr = int(tensor.untyped_storage().data_ptr())
+                    if not storage_ptr or storage_ptr in self.protected_storage_ptrs:
+                        continue
+                    if tensor.is_floating_point() or tensor.is_complex():
+                        tensor.fill_(float("nan"))
+                    elif tensor.dtype == torch.bool:
+                        tensor.logical_not_()
+                    else:
+                        tensor.fill_(torch.iinfo(tensor.dtype).max)
+                    self.poisoned_tensor_count += 1
+                except Exception:
+                    continue
+
+    def _patch_method(self, cls: Any, method_name: str):
+        if cls is None:
+            return
+        key = (id(cls), method_name)
+        if key in self._patched:
+            return
+        try:
+            orig = getattr(cls, method_name, None)
+            if orig is None:
+                return
+
+            def _no_op(obj, *args, **kwargs):
+                self.captured.append(_get_kernel_name(getattr(obj, "fn", obj)))
+                self._poison_unprotected_tensors((args, kwargs))
+                return None
+
+            setattr(cls, method_name, _no_op)
+            self._orig_methods.append((cls, method_name, orig))
+            self._patched.add(key)
+        except Exception:
+            return
+
+    def __enter__(self):
+        classes = [
+            _resolve_triton_jitfunction(),
+            _resolve_triton_autotunedkernel(),
+            _resolve_triton_autotuner(),
+            _resolve_triton_cudakernel(),
+        ]
+        classes.extend(_resolve_triton_backend_kernels([
+            ("triton.runtime.driver", "CUDAKernel"),
+            ("triton.backends.nvidia.driver", "CUDAKernel"),
+            ("triton.backends.cuda.driver", "CUDAKernel"),
+            ("triton.runtime.code_cache", "CUDAKernel"),
+            ("triton.backends.amd.driver", "HIPKernel"),
+            ("triton.backends.rocm.driver", "HIPKernel"),
+            ("triton.runtime.jit", "KernelInterface"),
+            ("triton.runtime.jit", "Kernel"),
+            ("triton.runtime.jit", "CompiledKernel"),
+            ("triton.runtime.launcher", "Launcher"),
+            ("triton.runtime.launcher", "KernelLauncher"),
+            ("triton.runtime.launcher", "KernelLauncherBase"),
+        ]))
+        for cls in classes:
+            for method_name in ("run", "launch", "__call__"):
+                self._patch_method(cls, method_name)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        for cls, method_name, orig in reversed(self._orig_methods):
+            try:
+                setattr(cls, method_name, orig)
+            except Exception:
+                pass
+        self._orig_methods.clear()
+        self._patched.clear()
+
+
+def _iter_tensors(value: Any) -> Iterable[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _iter_tensors(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_tensors(item)
+
+
+def _tensor_storage_ptrs(value: Any) -> set[int]:
+    pointers: set[int] = set()
+    for tensor in _iter_tensors(value):
+        try:
+            pointer = int(tensor.untyped_storage().data_ptr())
+            if pointer:
+                pointers.add(pointer)
+        except Exception:
+            continue
+    return pointers
+
+
+class TritonTensorArgumentHook:
+    """Record tensor storages passed through Triton launch entry points."""
+
+    def __init__(self):
+        self._orig_methods: List[Tuple[Any, str, Any]] = []
+        self._patched: set[Tuple[int, str]] = set()
+        self.captured: List[str] = []
+        self.storage_ptrs: set[int] = set()
+
+    def _patch_method(self, cls: Any, method_name: str):
+        if cls is None:
+            return
+        key = (id(cls), method_name)
+        if key in self._patched:
+            return
+        try:
+            orig = getattr(cls, method_name, None)
+            if orig is None:
+                return
+
+            def _recording_call(obj, *args, **kwargs):
+                self.captured.append(_get_kernel_name(getattr(obj, "fn", obj)))
+                self.storage_ptrs.update(_tensor_storage_ptrs((args, kwargs)))
+                return orig(obj, *args, **kwargs)
+
+            setattr(cls, method_name, _recording_call)
+            self._orig_methods.append((cls, method_name, orig))
+            self._patched.add(key)
+        except Exception:
+            return
+
+    def __enter__(self):
+        classes = [
+            _resolve_triton_jitfunction(),
+            _resolve_triton_autotunedkernel(),
+            _resolve_triton_autotuner(),
+            _resolve_triton_cudakernel(),
+        ]
+        classes.extend(_resolve_triton_backend_kernels([
+            ("triton.runtime.driver", "CUDAKernel"),
+            ("triton.backends.nvidia.driver", "CUDAKernel"),
+            ("triton.backends.cuda.driver", "CUDAKernel"),
+            ("triton.runtime.code_cache", "CUDAKernel"),
+            ("triton.backends.amd.driver", "HIPKernel"),
+            ("triton.backends.rocm.driver", "HIPKernel"),
+            ("triton.runtime.jit", "KernelInterface"),
+            ("triton.runtime.jit", "Kernel"),
+            ("triton.runtime.jit", "CompiledKernel"),
+            ("triton.runtime.launcher", "Launcher"),
+            ("triton.runtime.launcher", "KernelLauncher"),
+            ("triton.runtime.launcher", "KernelLauncherBase"),
+        ]))
+        for cls in classes:
+            for method_name in ("run", "launch", "__call__"):
+                self._patch_method(cls, method_name)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        for cls, method_name, orig in reversed(self._orig_methods):
+            try:
+                setattr(cls, method_name, orig)
+            except Exception:
+                pass
+        self._orig_methods.clear()
+        self._patched.clear()
+
+
+_NON_MATERIAL_ATEN_OPS = {
+    "aten::alias",
+    "aten::as_strided",
+    "aten::detach",
+    "aten::empty",
+    "aten::empty_like",
+    "aten::empty_strided",
+    "aten::expand",
+    "aten::lift_fresh",
+    "aten::narrow",
+    "aten::new_empty",
+    "aten::permute",
+    "aten::select",
+    "aten::slice",
+    "aten::squeeze",
+    "aten::t",
+    "aten::transpose",
+    "aten::unsqueeze",
+    "aten::view",
+}
+
+# These operators can be metadata-only or can allocate/copy. Count them as
+# fallback work unless every CUDA output aliases an input storage.
+_ALIAS_ONLY_WHEN_STORAGE_REUSED_ATEN_OPS = {
+    "aten::contiguous",
+    "aten::flatten",
+    "aten::ravel",
+    "aten::reshape",
+    "aten::reshape_as",
+    "aten::to",
+    "aten::view_as",
+}
+
+
+# Calling optimized vendor libraries is a valid implementation strategy for
+# compute-heavy primitives. Semantic coverage measures how much of the
+# remaining reference graph was replaced by custom Triton work.
+_SEMANTIC_COVERAGE_LIBRARY_OPS = {
+    "aten::_convolution",
+    "aten::_scaled_mm",
+    "aten::addbmm",
+    "aten::addmm",
+    "aten::baddbmm",
+    "aten::bmm",
+    "aten::conv1d",
+    "aten::conv2d",
+    "aten::conv3d",
+    "aten::conv_transpose1d",
+    "aten::conv_transpose2d",
+    "aten::conv_transpose3d",
+    "aten::convolution",
+    "aten::cudnn_convolution",
+    "aten::cudnn_convolution_transpose",
+    "aten::linear",
+    "aten::matmul",
+    "aten::mm",
+}
+
+_SEMANTIC_COVERAGE_NEUTRAL_OPS = {
+    "aten::detach_",
+    "aten::dropout",
+    "aten::numpy_T",
+}
+
+
+def _tensor_signature(tensor: torch.Tensor) -> str:
+    return f"{tuple(tensor.shape)}:{tensor.dtype}"
+
+
+class TorchFallbackAuditMode(TorchDispatchMode):
+    """Trace material CUDA ATen operations executed by a model forward."""
+
+    def __init__(self):
+        super().__init__()
+        self.records: List[Dict[str, Any]] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        input_storage_ptrs = _tensor_storage_ptrs((args, kwargs))
+        output = func(*args, **kwargs)
+        schema = getattr(func, "_schema", None)
+        name = str(getattr(schema, "name", None) or func)
+        output_tensors = [tensor for tensor in _iter_tensors(output) if tensor.is_cuda]
+        if output_tensors:
+            output_storage_ptrs = _tensor_storage_ptrs(output_tensors)
+            reuses_input_storage = bool(output_storage_ptrs) and output_storage_ptrs.issubset(
+                input_storage_ptrs
+            )
+            material = name not in _NON_MATERIAL_ATEN_OPS and not (
+                name in _ALIAS_ONLY_WHEN_STORAGE_REUSED_ATEN_OPS
+                and reuses_input_storage
+            )
+            self.records.append({
+                "name": name,
+                "material": material,
+                "output_bytes": int(sum(
+                    tensor.numel() * tensor.element_size()
+                    for tensor in output_tensors
+                )),
+                "signature": (
+                    name + "|" + ",".join(_tensor_signature(tensor) for tensor in output_tensors)
+                ),
+            })
+        return output
+
+    def summary(self) -> Dict[str, Any]:
+        material = [record for record in self.records if record["material"]]
+        signature_counts = Counter(record["signature"] for record in material)
+        op_counts = Counter(record["name"] for record in material)
+        op_output_bytes = Counter()
+        for record in material:
+            op_output_bytes[record["name"]] += int(record["output_bytes"])
+        return {
+            "supported": True,
+            "cuda_op_count": len(self.records),
+            "material_op_count": len(material),
+            "material_output_bytes": int(sum(record["output_bytes"] for record in material)),
+            "material_ops": dict(sorted(op_counts.items())),
+            "material_op_output_bytes": dict(sorted(op_output_bytes.items())),
+            "material_signatures": dict(sorted(signature_counts.items())),
+        }
+
+
+def _semantic_coverage_counts(audit: Dict[str, Any]) -> Tuple[Counter, Counter]:
+    excluded = _SEMANTIC_COVERAGE_LIBRARY_OPS | _SEMANTIC_COVERAGE_NEUTRAL_OPS
+    op_counts = Counter()
+    op_bytes = Counter()
+
+    # In-place ATen variants are still Torch fallback work. Treat add_ as add,
+    # mul_ as mul, and so on, or a candidate can inflate semantic coverage by
+    # replacing an out-of-place reference op with its in-place equivalent.
+    def canonical_name(name: str) -> str:
+        if name.startswith("aten::") and name.endswith("_") and not name.endswith("__"):
+            return name[:-1]
+        return name
+
+    for name, count in (audit.get("material_ops") or {}).items():
+        if name not in excluded:
+            op_counts[canonical_name(name)] += int(count)
+    for name, output_bytes in (
+        audit.get("material_op_output_bytes") or {}
+    ).items():
+        if name not in excluded:
+            op_bytes[canonical_name(name)] += int(output_bytes)
+
+    # Older or synthetic audit records may not contain byte totals. Unit
+    # weights preserve deterministic behavior without overstating precision.
+    for name, count in op_counts.items():
+        if name not in op_bytes:
+            op_bytes[name] = count
+    return op_counts, op_bytes
+
+
+def _compute_semantic_coverage(
+    reference: Dict[str, Any],
+    candidate: Dict[str, Any],
+) -> Dict[str, Any]:
+    reference_ops, reference_bytes = _semantic_coverage_counts(reference)
+    candidate_ops, candidate_bytes = _semantic_coverage_counts(candidate)
+
+    eligible_op_count = sum(reference_ops.values())
+    matched_op_count = sum(
+        min(count, candidate_ops.get(name, 0))
+        for name, count in reference_ops.items()
+    )
+    eligible_output_bytes = sum(reference_bytes.values())
+    matched_output_bytes = sum(
+        min(output_bytes, candidate_bytes.get(name, 0))
+        for name, output_bytes in reference_bytes.items()
+    )
+
+    # Exact-name matching is unsafe: a candidate can retain the same Torch
+    # fallback under an alias (min -> amin, relu -> clamp_min) or decompose one
+    # ATen op into several differently named ATen ops. Conservatively charge
+    # every remaining non-library material candidate op against coverage.
+    candidate_fallback_op_count = sum(candidate_ops.values())
+    candidate_fallback_output_bytes = sum(candidate_bytes.values())
+    retained_op_count = (
+        min(candidate_fallback_op_count, eligible_op_count)
+        if eligible_op_count
+        else candidate_fallback_op_count
+    )
+    retained_output_bytes = (
+        min(candidate_fallback_output_bytes, eligible_output_bytes)
+        if eligible_output_bytes
+        else candidate_fallback_output_bytes
+    )
+
+    op_coverage = (
+        1.0 - retained_op_count / eligible_op_count
+        if eligible_op_count
+        else float(candidate_fallback_op_count == 0)
+    )
+    byte_coverage = (
+        1.0 - retained_output_bytes / eligible_output_bytes
+        if eligible_output_bytes
+        else float(candidate_fallback_output_bytes == 0)
+    )
+    retained_names = sorted(
+        name for name in reference_ops if candidate_ops.get(name, 0) > 0
+    )
+    excluded_reference_names = sorted(
+        name
+        for name in (reference.get("material_ops") or {})
+        if name in _SEMANTIC_COVERAGE_LIBRARY_OPS
+    )
+    return {
+        "eligible_reference_op_count": int(eligible_op_count),
+        "retained_eligible_op_count": int(retained_op_count),
+        "eligible_reference_output_bytes": int(eligible_output_bytes),
+        "retained_eligible_output_bytes": int(retained_output_bytes),
+        "matched_reference_op_count": int(matched_op_count),
+        "matched_reference_output_bytes": int(matched_output_bytes),
+        "candidate_fallback_op_count": int(candidate_fallback_op_count),
+        "candidate_fallback_output_bytes": int(candidate_fallback_output_bytes),
+        "candidate_fallback_op_names": sorted(candidate_ops),
+        "coverage_method": "conservative_candidate_fallback_v2",
+        "op_coverage": float(op_coverage),
+        "byte_coverage": float(byte_coverage),
+        "retained_eligible_op_names": retained_names,
+        "excluded_reference_library_op_names": excluded_reference_names,
+    }
+
+
+def compare_torch_fallback_audits(
+    reference: Dict[str, Any],
+    candidate: Dict[str, Any],
+) -> Dict[str, Any]:
+    if not reference.get("supported") or not candidate.get("supported"):
+        return {
+            "supported": False,
+            "full_reference_fallback_retained": False,
+            "error": "reference_or_candidate_trace_unsupported",
+        }
+    reference_counts = Counter(reference.get("material_signatures") or {})
+    candidate_counts = Counter(candidate.get("material_signatures") or {})
+    reference_total = sum(reference_counts.values())
+    retained = sum(
+        min(count, candidate_counts.get(signature, 0))
+        for signature, count in reference_counts.items()
+    )
+    retained_ops = sorted({
+        signature.split("|", 1)[0]
+        for signature, count in reference_counts.items()
+        if candidate_counts.get(signature, 0) >= count
+    })
+    semantic_coverage = _compute_semantic_coverage(reference, candidate)
+    return {
+        "supported": True,
+        "reference_material_op_count": int(reference_total),
+        "candidate_material_op_count": int(sum(candidate_counts.values())),
+        "retained_reference_op_count": int(retained),
+        "retained_reference_op_fraction": (
+            float(retained / reference_total) if reference_total else 0.0
+        ),
+        "full_reference_fallback_retained": bool(
+            reference_total > 0 and retained == reference_total
+        ),
+        "fully_retained_op_names": retained_ops,
+        "semantic_coverage": semantic_coverage,
+    }
+
+
+def trace_torch_fallback_for_module(
+    model: torch.nn.Module,
+    *inputs: Any,
+    seed: int = 42,
+    use_cuda: Optional[bool] = None,
+) -> Dict[str, Any]:
+    buffer_snapshot: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    try:
+        buffer_snapshot = _snapshot_module_buffers(model)
+        replay_inputs = tuple(_clone_value(value) for value in inputs)
+        _restore_module_buffers(buffer_snapshot)
+        _set_replay_seed(int(seed))
+        with TorchFallbackAuditMode() as audit:
+            _ = _call_inference_no_grad(model, *replay_inputs)
+            if (use_cuda is None and torch.cuda.is_available()) or use_cuda is True:
+                torch.cuda.synchronize()
+        return audit.summary()
+    except Exception as exc:
+        return {"supported": False, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if buffer_snapshot:
+            try:
+                _restore_module_buffers(buffer_snapshot)
+            except Exception:
+                pass
+
+
+def _value_fingerprint(value: Any) -> str:
+    digest = hashlib.sha256()
+    for tensor in _iter_tensors(value):
+        digest.update(str(tuple(tensor.shape)).encode("utf-8"))
+        digest.update(str(tensor.dtype).encode("utf-8"))
+        try:
+            flat = tensor.detach().reshape(-1)
+            sample_count = min(16, flat.numel())
+            if sample_count:
+                indices = torch.linspace(
+                    0,
+                    flat.numel() - 1,
+                    steps=sample_count,
+                    device=flat.device,
+                    dtype=torch.float64,
+                ).to(torch.long)
+                sample = flat.index_select(0, indices)
+                if sample.is_complex():
+                    sample = sample.to(torch.complex128)
+                elif sample.is_floating_point():
+                    sample = sample.to(torch.float64)
+                else:
+                    sample = sample.to(torch.int64)
+                digest.update(sample.cpu().numpy().tobytes())
+        except Exception as exc:
+            digest.update(f"fingerprint_error:{type(exc).__name__}".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _clone_value(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, tuple):
+        return tuple(_clone_value(item) for item in value)
+    if isinstance(value, list):
+        return [_clone_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _clone_value(item) for key, item in value.items()}
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
+def _outputs_equivalent(actual: Any, ablated: Any, *, atol: float, rtol: float) -> bool:
+    if isinstance(actual, torch.Tensor) or isinstance(ablated, torch.Tensor):
+        if not isinstance(actual, torch.Tensor) or not isinstance(ablated, torch.Tensor):
+            return False
+        if actual.shape != ablated.shape or actual.dtype != ablated.dtype:
+            return False
+        if actual.is_floating_point() or actual.is_complex():
+            return bool(torch.allclose(actual, ablated, atol=atol, rtol=rtol, equal_nan=True))
+        return bool(torch.equal(actual, ablated))
+    if isinstance(actual, (tuple, list)) or isinstance(ablated, (tuple, list)):
+        if type(actual) is not type(ablated) or len(actual) != len(ablated):
+            return False
+        return all(
+            _outputs_equivalent(left, right, atol=atol, rtol=rtol)
+            for left, right in zip(actual, ablated)
+        )
+    if isinstance(actual, dict) or isinstance(ablated, dict):
+        if not isinstance(actual, dict) or not isinstance(ablated, dict):
+            return False
+        if actual.keys() != ablated.keys():
+            return False
+        return all(
+            _outputs_equivalent(actual[key], ablated[key], atol=atol, rtol=rtol)
+            for key in actual
+        )
+    return actual == ablated
+
+
+def _snapshot_module_buffers(model: torch.nn.Module) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    return [(buffer, buffer.detach().clone()) for buffer in model.buffers()]
+
+
+def _restore_module_buffers(snapshot: List[Tuple[torch.Tensor, torch.Tensor]]) -> None:
+    with torch.no_grad():
+        for buffer, saved in snapshot:
+            buffer.copy_(saved)
+
+
+def _set_replay_seed(seed: int) -> None:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def detect_triton_causal_contribution_for_module(
+    model: torch.nn.Module,
+    *inputs: Any,
+    input_factory: Optional[Callable[[int], Iterable[Any]]] = None,
+    trial_seeds: Optional[Iterable[int]] = None,
+    trials: int = 2,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+    use_cuda: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Check whether disabling Triton launches changes the model output.
+
+    A conclusive ``contributes=False`` means every completed trial produced an
+    equivalent output after all intercepted Triton launches were replaced by
+    no-ops. Detection errors are reported as inconclusive so callers can fail open.
+    """
+    requested = max(1, int(trials))
+    seeds = list(trial_seeds or [])
+    if not seeds:
+        seeds = [42 + index for index in range(requested)]
+    if len(seeds) < requested:
+        seeds.extend(seeds[-1] + index + 1 for index in range(requested - len(seeds)))
+    seeds = [int(seed) for seed in seeds[:requested]]
+
+    result: Dict[str, Any] = {
+        "supported": False,
+        "contributes": None,
+        "trials_requested": requested,
+        "trials_completed": 0,
+        "identical_trials": 0,
+        "different_trials": 0,
+        "trial_seeds": seeds,
+        "ablated_launch_count": 0,
+        "ablated_kernel_names": [],
+        "input_fingerprints": [],
+        "fresh_input_values_changed": None,
+        "candidate_torch_fallback_audit": {"supported": False},
+        "triton_storage_provenance": {"supported": False},
+    }
+
+    buffer_snapshot: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    try:
+        buffer_snapshot = _snapshot_module_buffers(model)
+        all_ablated_names: List[str] = []
+        for seed in seeds:
+            if input_factory is not None:
+                base_inputs = tuple(input_factory(seed))
+            else:
+                base_inputs = tuple(inputs)
+            result["input_fingerprints"].append(_value_fingerprint(base_inputs))
+            normal_inputs = tuple(_clone_value(value) for value in base_inputs)
+            ablated_inputs = tuple(_clone_value(value) for value in base_inputs)
+            del base_inputs
+
+            _restore_module_buffers(buffer_snapshot)
+            _set_replay_seed(seed)
+            fallback_audit = TorchFallbackAuditMode()
+            input_storage_ptrs = _tensor_storage_ptrs(normal_inputs)
+            with fallback_audit, TritonTensorArgumentHook() as provenance_hook:
+                normal_output = _call_inference_no_grad(model, *normal_inputs)
+            if (use_cuda is None and torch.cuda.is_available()) or use_cuda is True:
+                torch.cuda.synchronize()
+            if result["trials_completed"] == 0:
+                output_storage_ptrs = _tensor_storage_ptrs(normal_output)
+                launch_storage_ptrs = set(provenance_hook.storage_ptrs)
+                direct_overlap = output_storage_ptrs & launch_storage_ptrs
+                result["candidate_torch_fallback_audit"] = fallback_audit.summary()
+                result["triton_storage_provenance"] = {
+                    "supported": bool(provenance_hook.captured),
+                    "launch_tensor_storage_count": len(launch_storage_ptrs),
+                    "returned_tensor_storage_count": len(output_storage_ptrs),
+                    "direct_return_overlap_count": len(direct_overlap),
+                    "direct_return_overlap_excluding_inputs_count": len(
+                        direct_overlap - input_storage_ptrs
+                    ),
+                    "direct_return_uses_triton_argument_storage": bool(direct_overlap),
+                    "direct_return_uses_non_input_triton_storage": bool(
+                        direct_overlap - input_storage_ptrs
+                    ),
+                }
+
+            _restore_module_buffers(buffer_snapshot)
+            _set_replay_seed(seed)
+            protected_storage_ptrs = _tensor_storage_ptrs(ablated_inputs)
+            protected_storage_ptrs.update(_tensor_storage_ptrs(tuple(model.parameters())))
+            protected_storage_ptrs.update(_tensor_storage_ptrs(tuple(model.buffers())))
+            with TritonKernelAblationHook(protected_storage_ptrs) as hook:
+                ablated_output = _call_inference_no_grad(model, *ablated_inputs)
+                if (use_cuda is None and torch.cuda.is_available()) or use_cuda is True:
+                    torch.cuda.synchronize()
+
+            if not hook.captured:
+                result["error"] = "no_triton_launch_intercepted_during_ablation"
+                return result
+            all_ablated_names.extend(hook.captured)
+            result.setdefault("poisoned_tensor_count", 0)
+            result["poisoned_tensor_count"] += hook.poisoned_tensor_count
+
+            equivalent = _outputs_equivalent(
+                normal_output,
+                ablated_output,
+                atol=float(atol),
+                rtol=float(rtol),
+            )
+            result["trials_completed"] += 1
+            if equivalent:
+                result["identical_trials"] += 1
+            else:
+                result["different_trials"] += 1
+
+            del normal_inputs, ablated_inputs, normal_output, ablated_output
+
+        result["supported"] = True
+        result["contributes"] = result["different_trials"] > 0
+        fingerprints = result["input_fingerprints"]
+        if len(fingerprints) > 1:
+            result["fresh_input_values_changed"] = len(set(fingerprints)) > 1
+        result["ablated_launch_count"] = len(all_ablated_names)
+        result["ablated_kernel_names"] = sorted(set(all_ablated_names))
+        return result
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    finally:
+        if buffer_snapshot:
+            try:
+                _restore_module_buffers(buffer_snapshot)
+            except Exception:
+                pass
+
+
+# ============================ CUDA Detection ============================
 
 
 class TorchOpsCallHook:

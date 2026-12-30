@@ -30,9 +30,9 @@ class MockVerl:
                 return (tensor * mask).sum(dim=dim) / mask.sum(dim=dim)
 
 
-sys.modules['verl'] = MockVerl()
-sys.modules['verl.utils'] = MockVerl.utils
-sys.modules['verl.utils.torch_functional'] = MockVerl.utils.torch_functional
+sys.modules["verl"] = MockVerl()
+sys.modules["verl.utils"] = MockVerl.utils
+sys.modules["verl.utils.torch_functional"] = MockVerl.utils.torch_functional
 
 from verl_patch.trainer.code.filters import PPOBatchFilter, PPOFilterConfig
 
@@ -47,7 +47,7 @@ def test_dict_fromkeys_preserves_order():
     print("TEST: dict.fromkeys() preserves order")
     print("=" * 70)
 
-    uids = ['group_A'] * 4 + ['group_B'] * 4 + ['group_C'] * 4
+    uids = ["group_A"] * 4 + ["group_B"] * 4 + ["group_C"] * 4
 
     # Test 10 times to ensure consistency
     results = []
@@ -58,10 +58,14 @@ def test_dict_fromkeys_preserves_order():
             print(f"  Result: {unique_uids}")
 
     # All results should be identical
-    assert all(r == results[0] for r in results), "dict.fromkeys() should be deterministic"
+    assert all(r == results[0] for r in results), (
+        "dict.fromkeys() should be deterministic"
+    )
 
     # Should preserve order
-    assert results[0] == ['group_A', 'group_B', 'group_C'], "Should preserve first occurrence order"
+    assert results[0] == ["group_A", "group_B", "group_C"], (
+        "Should preserve first occurrence order"
+    )
 
     print("✅ PASS: dict.fromkeys() is deterministic and preserves order")
     return True
@@ -82,7 +86,7 @@ def test_filter_group_order_reproducibility():
 
     # Create batch with multiple groups
     batch_data = {
-        'rewards': torch.tensor(
+        "rewards": torch.tensor(
             [
                 0.1,
                 0.2,
@@ -98,11 +102,11 @@ def test_filter_group_order_reproducibility():
                 1.2,  # group_C
             ]
         ),
-        'response_lengths': torch.tensor([100] * 12),
-        'response_mask': torch.ones(12, 100, dtype=torch.bool),
+        "response_lengths": torch.tensor([100] * 12),
+        "response_mask": torch.ones(12, 100, dtype=torch.bool),
     }
 
-    uids = ['group_A'] * 4 + ['group_B'] * 4 + ['group_C'] * 4
+    uids = ["group_A"] * 4 + ["group_B"] * 4 + ["group_C"] * 4
 
     print(f"  Input order: group_A, group_B, group_C")
 
@@ -168,16 +172,23 @@ except Exception as e:
     results = []
     for i in range(3):
         try:
-            result = subprocess.run([sys.executable, '-c', test_code], capture_output=True, text=True, timeout=10)
+            result = subprocess.run(
+                [sys.executable, "-c", test_code],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             if result.returncode == 0:
                 results.append(result.stdout.strip())
         except Exception as e:
-            print(f"  Subprocess {i+1} skipped: {e}")
+            print(f"  Subprocess {i + 1} skipped: {e}")
             return True  # Skip this test if subprocess fails
 
     if results and len(results) >= 2:
         print(f"  Process 1 result: {results[0]}")
-        assert all(r == results[0] for r in results), "Should be identical across processes"
+        assert all(r == results[0] for r in results), (
+            "Should be identical across processes"
+        )
         print("✅ PASS: Results identical across subprocesses")
     else:
         print("⊘ SKIP: Subprocess test not applicable")
@@ -206,14 +217,16 @@ def test_basic_filtering():
     filter = PPOBatchFilter(config)
 
     batch_data = {
-        'rewards': torch.tensor([1.0, 0.5, -0.5, 0.8, -0.2, 0.3, 0.7]),
-        'response_lengths': torch.tensor([100, 150, 250, 180, 120, 200, 140]),
-        'response_mask': torch.ones(7, 100, dtype=torch.bool),
+        "rewards": torch.tensor([1.0, 0.5, -0.5, 0.8, -0.2, 0.3, 0.7]),
+        "response_lengths": torch.tensor([100, 150, 250, 180, 120, 200, 140]),
+        "response_mask": torch.ones(7, 100, dtype=torch.bool),
     }
     # uid_0: 3 samples, uid_1: 3 samples, uid_2: 1 sample (rejected - below min)
-    uids = ['uid_0', 'uid_0', 'uid_0', 'uid_1', 'uid_1', 'uid_1', 'uid_2']
+    uids = ["uid_0", "uid_0", "uid_0", "uid_1", "uid_1", "uid_1", "uid_2"]
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     print(f"  Selected {len(selected_indices)} samples")
     assert len(selected_indices) >= 3, f"Should select at least 3 samples"
@@ -232,16 +245,18 @@ def test_empty_batch():
     filter = PPOBatchFilter(config)
 
     batch_data = {
-        'rewards': torch.tensor([]),
-        'response_lengths': torch.tensor([]),
-        'response_mask': torch.ones(0, 100, dtype=torch.bool),
+        "rewards": torch.tensor([]),
+        "response_lengths": torch.tensor([]),
+        "response_mask": torch.ones(0, 100, dtype=torch.bool),
     }
     uids = []
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     assert len(selected_indices) == 0
-    assert metrics['batch/total_samples_generated'] == 0
+    assert metrics["batch/total_samples_generated"] == 0
 
     print("✅ PASS: Empty batch handled correctly")
     return True
@@ -261,18 +276,18 @@ def test_selection_strategies():
     strategies = ["uniform", "efficiency", "efficiency_stochastic"]
 
     batch_data = {
-        'rewards': torch.tensor([0.9, 0.1, 0.8, 0.2, 0.7, 0.3, 0.6, 0.4]),
-        'response_lengths': torch.tensor([200, 50, 180, 60, 160, 70, 140, 80]),
-        'response_mask': torch.ones(8, 100, dtype=torch.bool),
+        "rewards": torch.tensor([0.9, 0.1, 0.8, 0.2, 0.7, 0.3, 0.6, 0.4]),
+        "response_lengths": torch.tensor([200, 50, 180, 60, 160, 70, 140, 80]),
+        "response_mask": torch.ones(8, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 8  # Oversampled: 8 -> 4
+    uids = ["uid_0"] * 8  # Oversampled: 8 -> 4
 
     for strategy in strategies:
         config = PPOFilterConfig(
             sample_selection_strategy=strategy,
             target_group_size=4,
         )
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
 
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
 
@@ -301,7 +316,7 @@ def test_low_variance_group_rejection():
     filter = PPOBatchFilter(config)
 
     batch_data = {
-        'rewards': torch.tensor(
+        "rewards": torch.tensor(
             [
                 0.1,
                 0.2,
@@ -317,17 +332,19 @@ def test_low_variance_group_rejection():
                 1.2,  # group_2: good variance (keep)
             ]
         ),
-        'response_lengths': torch.tensor([100] * 12),
-        'response_mask': torch.ones(12, 100, dtype=torch.bool),
+        "response_lengths": torch.tensor([100] * 12),
+        "response_mask": torch.ones(12, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 4 + ['uid_1'] * 4 + ['uid_2'] * 4
+    uids = ["uid_0"] * 4 + ["uid_1"] * 4 + ["uid_2"] * 4
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     selected_uids = [uids[i] for i in selected_indices]
-    assert 'uid_0' in selected_uids, "Group 0 should be kept"
-    assert 'uid_1' not in selected_uids, "Group 1 should be rejected (low variance)"
-    assert 'uid_2' in selected_uids, "Group 2 should be kept"
+    assert "uid_0" in selected_uids, "Group 0 should be kept"
+    assert "uid_1" not in selected_uids, "Group 1 should be rejected (low variance)"
+    assert "uid_2" in selected_uids, "Group 2 should be kept"
 
     print(f"  Rejected low variance group as expected")
     print("✅ PASS: Low variance group filtering works")
@@ -348,23 +365,31 @@ def test_group_level_length_filtering():
     filter = PPOBatchFilter(config)
 
     batch_data = {
-        'rewards': torch.tensor([0.5, 0.6, 0.7, 0.8, 0.4, 0.3, 0.2, 0.1]),
-        'response_lengths': torch.tensor([100, 200, 120, 180, 160, 170, 180, 190]),
-        'response_mask': torch.ones(8, 100, dtype=torch.bool),
+        "rewards": torch.tensor([0.5, 0.6, 0.7, 0.8, 0.4, 0.3, 0.2, 0.1]),
+        "response_lengths": torch.tensor([100, 200, 120, 180, 160, 170, 180, 190]),
+        "response_mask": torch.ones(8, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 4 + ['uid_1'] * 4  # uid_0: mixed lengths, uid_1: all > 150
+    uids = ["uid_0"] * 4 + ["uid_1"] * 4  # uid_0: mixed lengths, uid_1: all > 150
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     selected_uids = [uids[i] for i in selected_indices]
-    assert 'uid_0' in selected_uids, "Group 0 should be kept (has samples under max_length)"
-    assert 'uid_1' not in selected_uids, "Group 1 should be filtered (all samples over max_length)"
+    assert "uid_0" in selected_uids, (
+        "Group 0 should be kept (has samples under max_length)"
+    )
+    assert "uid_1" not in selected_uids, (
+        "Group 1 should be filtered (all samples over max_length)"
+    )
 
     # Over-length individual samples in group 0 can still be selected
-    selected_lengths = batch_data['response_lengths'][selected_indices]
+    selected_lengths = batch_data["response_lengths"][selected_indices]
     over_length_count = (selected_lengths > 150).sum().item()
     print(f"  Over-length samples in selection: {over_length_count}")
-    assert over_length_count > 0, "Should have selected some over-length samples from group 0"
+    assert over_length_count > 0, (
+        "Should have selected some over-length samples from group 0"
+    )
 
     print("✅ PASS: Group-level length filtering works correctly")
     return True
@@ -389,16 +414,18 @@ def test_all_groups_filtered():
 
     # All groups have identical rewards (low variance)
     batch_data = {
-        'rewards': torch.tensor([0.5, 0.5, 0.5, 0.5, 0.7, 0.7, 0.7, 0.7]),
-        'response_lengths': torch.tensor([100] * 8),
-        'response_mask': torch.ones(8, 100, dtype=torch.bool),
+        "rewards": torch.tensor([0.5, 0.5, 0.5, 0.5, 0.7, 0.7, 0.7, 0.7]),
+        "response_lengths": torch.tensor([100] * 8),
+        "response_mask": torch.ones(8, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 4 + ['uid_1'] * 4
+    uids = ["uid_0"] * 4 + ["uid_1"] * 4
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     assert len(selected_indices) == 0, "All groups should be filtered"
-    assert metrics['batch/critical_empty_batch'] == 1
+    assert metrics["batch/critical_empty_batch"] == 1
 
     print("✅ PASS: All-groups-filtered case handled correctly")
     return True
@@ -414,7 +441,7 @@ def test_very_large_batch():
         target_group_size=8,
         min_group_size=None,  # Auto-set to 5 (> 8//2)
     )
-    filter = PPOBatchFilter(config, data_config={'seed': 42})
+    filter = PPOBatchFilter(config, data_config={"seed": 42})
 
     # 100 groups, each with 8 samples
     n_groups = 100
@@ -422,13 +449,15 @@ def test_very_large_batch():
     total_samples = n_groups * samples_per_group
 
     batch_data = {
-        'rewards': torch.randn(total_samples),
-        'response_lengths': torch.randint(50, 200, (total_samples,)),
-        'response_mask': torch.ones(total_samples, 100, dtype=torch.bool),
+        "rewards": torch.randn(total_samples),
+        "response_lengths": torch.randint(50, 200, (total_samples,)),
+        "response_mask": torch.ones(total_samples, 100, dtype=torch.bool),
     }
-    uids = [f'uid_{i}' for i in range(n_groups) for _ in range(samples_per_group)]
+    uids = [f"uid_{i}" for i in range(n_groups) for _ in range(samples_per_group)]
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     print(f"  Processed {total_samples} samples")
     print(f"  Selected {len(selected_indices)} samples")
@@ -452,21 +481,23 @@ def test_determinism_with_random_group_selection():
     )
 
     batch_data = {
-        'rewards': torch.randn(40),
-        'response_lengths': torch.randint(50, 150, (40,)),
-        'response_mask': torch.ones(40, 100, dtype=torch.bool),
+        "rewards": torch.randn(40),
+        "response_lengths": torch.randint(50, 150, (40,)),
+        "response_mask": torch.ones(40, 100, dtype=torch.bool),
     }
-    uids = [f'uid_{i}' for i in range(10) for _ in range(4)]  # 10 groups
+    uids = [f"uid_{i}" for i in range(10) for _ in range(4)]  # 10 groups
 
     # Run multiple times with same seed
     results = []
     for _ in range(5):
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
         results.append(selected_indices.tolist())
 
     # Check all identical
-    assert all(r == results[0] for r in results), "Should be deterministic with random selection"
+    assert all(r == results[0] for r in results), (
+        "Should be deterministic with random selection"
+    )
 
     print(f"  Selected {len(results[0])} samples consistently")
     print("✅ PASS: Random group selection is deterministic")
@@ -485,21 +516,23 @@ def test_determinism_with_stochastic_strategy():
     )
 
     batch_data = {
-        'rewards': torch.randn(24),
-        'response_lengths': torch.randint(50, 150, (24,)),
-        'response_mask': torch.ones(24, 100, dtype=torch.bool),
+        "rewards": torch.randn(24),
+        "response_lengths": torch.randint(50, 150, (24,)),
+        "response_mask": torch.ones(24, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 8 + ['uid_1'] * 8 + ['uid_2'] * 8
+    uids = ["uid_0"] * 8 + ["uid_1"] * 8 + ["uid_2"] * 8
 
     # Run multiple times with same seed
     results = []
     for _ in range(5):
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
         results.append(selected_indices.tolist())
 
     # Check all identical
-    assert all(r == results[0] for r in results), "Stochastic strategy should be deterministic with same seed"
+    assert all(r == results[0] for r in results), (
+        "Stochastic strategy should be deterministic with same seed"
+    )
 
     print(f"  Selected {len(results[0])} samples consistently")
     print("✅ PASS: Stochastic strategy is deterministic")
@@ -519,22 +552,24 @@ def test_determinism_with_mixed_groups():
     )
 
     batch_data = {
-        'rewards': torch.randn(36),
-        'response_lengths': torch.randint(50, 150, (36,)),
-        'response_mask': torch.ones(36, 100, dtype=torch.bool),
+        "rewards": torch.randn(36),
+        "response_lengths": torch.randint(50, 150, (36,)),
+        "response_mask": torch.ones(36, 100, dtype=torch.bool),
     }
     # 5 groups with varying sizes: 8, 8, 5, 6, 9
-    uids = ['uid_0'] * 8 + ['uid_1'] * 8 + ['uid_2'] * 5 + ['uid_3'] * 6 + ['uid_4'] * 9
+    uids = ["uid_0"] * 8 + ["uid_1"] * 8 + ["uid_2"] * 5 + ["uid_3"] * 6 + ["uid_4"] * 9
 
     # Run multiple times
     results = []
     for _ in range(5):
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
         results.append(selected_indices.tolist())
 
     # Check all identical
-    assert all(r == results[0] for r in results), "Should be deterministic with mixed groups"
+    assert all(r == results[0] for r in results), (
+        "Should be deterministic with mixed groups"
+    )
 
     print(f"  Selected {len(results[0])} samples consistently")
     print("✅ PASS: Mixed group selection is deterministic")
@@ -554,7 +589,7 @@ def test_determinism_with_combined_filters():
     )
 
     batch_data = {
-        'rewards': torch.tensor(
+        "rewards": torch.tensor(
             [
                 0.1,
                 0.2,
@@ -574,7 +609,7 @@ def test_determinism_with_combined_filters():
                 0.8,  # group_3: good
             ]
         ),
-        'response_lengths': torch.tensor(
+        "response_lengths": torch.tensor(
             [
                 80,
                 90,
@@ -594,19 +629,21 @@ def test_determinism_with_combined_filters():
                 90,  # group_3
             ]
         ),
-        'response_mask': torch.ones(16, 100, dtype=torch.bool),
+        "response_mask": torch.ones(16, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 4 + ['uid_1'] * 4 + ['uid_2'] * 4 + ['uid_3'] * 4
+    uids = ["uid_0"] * 4 + ["uid_1"] * 4 + ["uid_2"] * 4 + ["uid_3"] * 4
 
     # Run multiple times
     results = []
     for _ in range(5):
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
         results.append(selected_indices.tolist())
 
     # Check all identical
-    assert all(r == results[0] for r in results), "Should be deterministic with combined filters"
+    assert all(r == results[0] for r in results), (
+        "Should be deterministic with combined filters"
+    )
 
     print(f"  Selected {len(results[0])} samples consistently")
     print("✅ PASS: Combined filtering is deterministic")
@@ -625,17 +662,17 @@ def test_determinism_with_non_alphabetical_uids():
     )
 
     batch_data = {
-        'rewards': torch.randn(12),
-        'response_lengths': torch.randint(50, 150, (12,)),
-        'response_mask': torch.ones(12, 100, dtype=torch.bool),
+        "rewards": torch.randn(12),
+        "response_lengths": torch.randint(50, 150, (12,)),
+        "response_mask": torch.ones(12, 100, dtype=torch.bool),
     }
     # UIDs in non-alphabetical order: zebra, apple, middle, banana
-    uids = ['zebra'] * 3 + ['apple'] * 3 + ['middle'] * 3 + ['banana'] * 3
+    uids = ["zebra"] * 3 + ["apple"] * 3 + ["middle"] * 3 + ["banana"] * 3
 
     # Run multiple times
     results = []
     for _ in range(5):
-        filter = PPOBatchFilter(config, data_config={'seed': 42})
+        filter = PPOBatchFilter(config, data_config={"seed": 42})
         selected_indices, _ = filter.filter_batch(batch_data, uids, return_indices=True)
         results.append(selected_indices.tolist())
 
@@ -644,7 +681,9 @@ def test_determinism_with_non_alphabetical_uids():
 
     # Verify order is zebra, apple, middle, banana (not alphabetical)
     expected_order = list(range(12))  # Should be [0,1,2,3,4,5,6,7,8,9,10,11]
-    assert results[0] == expected_order, "Should preserve insertion order, not sort alphabetically"
+    assert results[0] == expected_order, (
+        "Should preserve insertion order, not sort alphabetically"
+    )
 
     print(f"  Order preserved: zebra → apple → middle → banana")
     print("✅ PASS: Insertion order preserved (not alphabetical)")
@@ -670,26 +709,234 @@ def test_full_pipeline():
         reward_threshold=None,
         max_response_length=None,
     )
-    filter = PPOBatchFilter(config, data_config={'seed': 42})
+    filter = PPOBatchFilter(config, data_config={"seed": 42})
 
     # 3 groups, each with exactly target_group_size samples
     batch_data = {
-        'rewards': torch.randn(24),
-        'response_lengths': torch.randint(50, 150, (24,)),
-        'response_mask': torch.ones(24, 100, dtype=torch.bool),
+        "rewards": torch.randn(24),
+        "response_lengths": torch.randint(50, 150, (24,)),
+        "response_mask": torch.ones(24, 100, dtype=torch.bool),
     }
-    uids = ['uid_0'] * 8 + ['uid_1'] * 8 + ['uid_2'] * 8
+    uids = ["uid_0"] * 8 + ["uid_1"] * 8 + ["uid_2"] * 8
 
-    selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
+    selected_indices, metrics = filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
 
     # Should select all samples
     assert len(selected_indices) == 24
-    assert metrics['batch/selection_rate'] == 1.0
-    assert metrics['batch/complete_groups_selected'] == 3
+    assert metrics["batch/selection_rate"] == 1.0
+    assert metrics["batch/complete_groups_selected"] == 3
 
     print(f"  Selected {len(selected_indices)}/24 samples (100%)")
     print("✅ PASS: Full pipeline integration works")
     return True
+
+
+def test_27_generated_samples_fill_target_group_of_16():
+    """A 27-sample group can retain 16 samples after roughly 40% filtering."""
+    config = PPOFilterConfig(
+        sample_selection_strategy="uniform",
+        target_group_size=16,
+        target_num_groups=1,
+        min_group_size=9,
+        reject_low_variance_groups=False,
+        reward_threshold=0.5,
+    )
+    batch_filter = PPOBatchFilter(config, data_config={"seed": 42})
+    batch_data = {
+        "rewards": torch.cat([torch.ones(16), torch.zeros(11)]),
+        "response_mask": torch.ones(27, 100, dtype=torch.bool),
+    }
+
+    selected_indices, metrics = batch_filter.filter_batch(
+        batch_data, ["uid_0"] * 27, return_indices=True
+    )
+
+    assert len(selected_indices) == 16
+    assert metrics["batch/complete_groups_selected"] == 1
+
+
+def test_clean_correct_gate_keeps_only_mixed_groups():
+    config = PPOFilterConfig(
+        sample_selection_strategy="uniform",
+        target_group_size=8,
+        target_num_groups=3,
+        reject_low_variance_groups=False,
+        require_clean_correct_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config, data_config={"seed": 42})
+    batch_data = {
+        "rewards": torch.cat(
+            [
+                torch.linspace(-1.0, 0.02, 27),
+                torch.ones(27),
+                torch.cat([torch.full((26,), 0.02), torch.ones(1)]),
+            ]
+        ),
+        "clean_correct": torch.cat(
+            [
+                torch.zeros(27, dtype=torch.bool),
+                torch.ones(27, dtype=torch.bool),
+                torch.cat(
+                    [torch.zeros(26, dtype=torch.bool), torch.ones(1, dtype=torch.bool)]
+                ),
+            ]
+        ),
+        "response_mask": torch.ones(81, 100, dtype=torch.bool),
+    }
+    uids = ["no_clean"] * 27 + ["all_clean"] * 27 + ["mixed"] * 27
+
+    selected_indices, metrics = batch_filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
+
+    assert len(selected_indices) == 8
+    assert {uids[index] for index in selected_indices.tolist()} == {"mixed"}
+    selected_clean = batch_data["clean_correct"][selected_indices]
+    assert selected_clean.any()
+    assert (~selected_clean).any()
+    assert metrics["batch/no_clean_correct_groups"] == 1
+    assert metrics["batch/all_clean_correct_groups"] == 1
+    assert metrics["batch/mixed_clean_correct_groups"] == 1
+    assert metrics["batch/clean_correct_gate_rejected_groups"] == 2
+
+
+def test_clean_correct_gate_repairs_oversampled_selection():
+    config = PPOFilterConfig(
+        sample_selection_strategy="uniform",
+        target_group_size=8,
+        target_num_groups=1,
+        reject_low_variance_groups=False,
+        require_clean_correct_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config, data_config={"seed": 42})
+    batch_filter._select_samples = lambda rewards, lengths, target_n: torch.arange(
+        target_n
+    )
+    batch_data = {
+        "rewards": torch.cat([torch.full((26,), 0.02), torch.ones(1)]),
+        "clean_correct": torch.cat(
+            [torch.zeros(26, dtype=torch.bool), torch.ones(1, dtype=torch.bool)]
+        ),
+        "response_mask": torch.ones(27, 100, dtype=torch.bool),
+    }
+
+    selected_indices, metrics = batch_filter.filter_batch(
+        batch_data, ["mixed"] * 27, return_indices=True
+    )
+
+    selected_clean = batch_data["clean_correct"][selected_indices]
+    assert selected_clean.any()
+    assert (~selected_clean).any()
+    assert metrics["batch/mixed_selection_repairs"] == 1
+
+
+def test_clean_correct_gate_requires_success_flags():
+    config = PPOFilterConfig(
+        target_group_size=8,
+        reject_low_variance_groups=False,
+        require_clean_correct_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config)
+    batch_data = {
+        "rewards": torch.arange(8, dtype=torch.float32),
+        "response_mask": torch.ones(8, 100, dtype=torch.bool),
+    }
+
+    try:
+        batch_filter.filter_batch(batch_data, ["uid"] * 8, return_indices=True)
+    except ValueError as exc:
+        assert "clean_correct" in str(exc)
+    else:
+        raise AssertionError("missing clean_correct flags must fail closed")
+
+
+def test_stage_progress_gate_admits_partial_progress_without_clean_correct():
+    config = PPOFilterConfig(
+        sample_selection_strategy="uniform",
+        target_group_size=4,
+        target_num_groups=3,
+        reject_low_variance_groups=False,
+        require_clean_correct_mixed_groups=True,
+        allow_stage_progress_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config, data_config={"seed": 42})
+    batch_data = {
+        "rewards": torch.tensor(
+            [0.0, 0.05, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        ),
+        "clean_correct": torch.tensor([False] * 8 + [True, False, False, False]),
+        "stage_progress": torch.tensor(
+            [0.0, 0.25, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ),
+        "stage_reward_eligible": torch.tensor([False, True, True, True] + [False] * 8),
+        "response_mask": torch.ones(12, 100, dtype=torch.bool),
+    }
+    uids = ["stage_mixed"] * 4 + ["flat_failure"] * 4 + ["clean_mixed"] * 4
+
+    selected_indices, metrics = batch_filter.filter_batch(
+        batch_data, uids, return_indices=True
+    )
+
+    assert {uids[index] for index in selected_indices.tolist()} == {
+        "stage_mixed",
+        "clean_mixed",
+    }
+    assert metrics["batch/stage_progress_mixed_groups"] == 1
+    assert metrics["batch/mixed_clean_correct_groups"] == 1
+    assert metrics["batch/no_clean_correct_groups"] == 1
+    assert metrics["batch/group_admission_rejected_groups"] == 1
+
+
+def test_stage_progress_gate_repairs_oversampled_selection_contrast():
+    config = PPOFilterConfig(
+        sample_selection_strategy="uniform",
+        target_group_size=4,
+        target_num_groups=1,
+        reject_low_variance_groups=False,
+        allow_stage_progress_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config, data_config={"seed": 42})
+    batch_filter._select_samples = lambda rewards, lengths, target_n: torch.arange(
+        target_n
+    )
+    batch_data = {
+        "rewards": torch.tensor([0.1] * 7 + [0.0]),
+        "clean_correct": torch.zeros(8, dtype=torch.bool),
+        "stage_progress": torch.tensor([0.5] * 7 + [0.0]),
+        "stage_reward_eligible": torch.ones(8, dtype=torch.bool),
+        "response_mask": torch.ones(8, 100, dtype=torch.bool),
+    }
+
+    selected_indices, metrics = batch_filter.filter_batch(
+        batch_data, ["stage_mixed"] * 8, return_indices=True
+    )
+
+    selected_progress = batch_data["stage_progress"][selected_indices]
+    assert selected_progress.max() > selected_progress.min()
+    assert metrics["batch/stage_selection_repairs"] == 1
+
+
+def test_stage_progress_gate_requires_stage_scalars():
+    config = PPOFilterConfig(
+        target_group_size=4,
+        reject_low_variance_groups=False,
+        allow_stage_progress_mixed_groups=True,
+    )
+    batch_filter = PPOBatchFilter(config)
+    batch_data = {
+        "rewards": torch.arange(4, dtype=torch.float32),
+        "clean_correct": torch.zeros(4, dtype=torch.bool),
+        "response_mask": torch.ones(4, 100, dtype=torch.bool),
+    }
+
+    try:
+        batch_filter.filter_batch(batch_data, ["uid"] * 4, return_indices=True)
+    except ValueError as exc:
+        assert "stage_progress" in str(exc)
+    else:
+        raise AssertionError("missing StageSpec scalars must fail closed")
 
 
 # ============================================================================
@@ -763,9 +1010,9 @@ def run_all_tests():
     total_tests = 0
 
     for category_name, category_tests in tests:
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print(f"Category: {category_name}")
-        print(f"{'='*70}")
+        print(f"{'=' * 70}")
 
         for test in category_tests:
             total_tests += 1

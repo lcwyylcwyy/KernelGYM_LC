@@ -1,11 +1,14 @@
 import json
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pprint import pprint
 from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
+import threading
+import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -41,7 +44,9 @@ from verl_patch.monkey_patch.monkey_patch import create_colocated_worker_cls_pat
 
 # AIIC VERL filters
 from verl_patch.trainer.code.filters import PPOBatchFilter, PPOFilterConfig
-from verl_patch.trainer.code.metrics.multi_turn_metrics import compute_multi_turn_metrics
+from verl_patch.trainer.code.metrics.multi_turn_metrics import (
+    compute_multi_turn_metrics,
+)
 
 # AIIC VERL metrics
 from verl_patch.trainer.code.metrics.unified_metrics import compute_all_training_metrics
@@ -67,6 +72,22 @@ from verl_patch.utils.samplers.refresh_moderate_sampler import RefreshSolveRateS
 from kernel.metrics.kernel_multi_turn_metrics import compute_kernel_multi_turn_metrics
 from kernel.trainer.ppo.core_algos import shape_rewards
 from kernel.rewards.coverage_helper import compute_coverage_rejection_mask
+from kernel.staged_collection import collect_staged_prompts
+
+
+HARD_PROMPT_QUEUE_STATE_FILE = "hard_prompt_queue.pt"
+HARD_PROMPT_QUEUE_STATE_VERSION = 1
+
+
+def resolve_rollout_collection_batch_size(data_config) -> int:
+    """Resolve prompts collected per rollout independently of update batch size."""
+    update_batch_size = int(data_config.train_batch_size)
+    collection_batch_size = int(data_config.get("gen_batch_size", update_batch_size))
+    if collection_batch_size < 1:
+        raise ValueError(
+            f"data.gen_batch_size must be positive, got {collection_batch_size}"
+        )
+    return collection_batch_size
 
 
 def compute_response_mask(data: DataProto):
@@ -76,6 +97,551 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
+def inspect_clean_correct_rollout_batch(
+    gen_batch_output: Optional[DataProto],
+    expected_uids: list,
+    samples_per_prompt: int,
+    allow_stage_progress_mixed_groups: bool = False,
+) -> Tuple[bool, Dict[str, int]]:
+    """Check that every prompt has a complete, trainable contrast group."""
+    if samples_per_prompt < 1:
+        raise ValueError(
+            f"samples_per_prompt must be positive, got {samples_per_prompt}"
+        )
+    if len(set(expected_uids)) != len(expected_uids):
+        raise ValueError("expected prompt UIDs must be unique")
+
+    expected_samples = len(expected_uids) * samples_per_prompt
+    stats = {
+        "expected_samples": expected_samples,
+        "output_samples": 0,
+        "clean_correct_samples": 0,
+        "incomplete_prompts": len(expected_uids),
+        "unsolved_prompts": len(expected_uids),
+        "all_clean_prompts": 0,
+        "stage_metadata_missing_samples": 0,
+        "stage_progress_mixed_prompts": 0,
+        "admissible_prompts": 0,
+        "masked_samples": 0,
+    }
+    if (
+        gen_batch_output is None
+        or gen_batch_output.batch is None
+        or len(gen_batch_output.batch) == 0
+    ):
+        return False, stats
+
+    output_samples = len(gen_batch_output.batch)
+    output_uids = gen_batch_output.non_tensor_batch.get("uid")
+    reward_extra_info = gen_batch_output.non_tensor_batch.get("reward_extra_info")
+    if output_uids is None:
+        raise ValueError("retry-until-clean-correct requires rollout output UIDs")
+    if reward_extra_info is None:
+        raise ValueError("retry-until-clean-correct requires reward_extra_info")
+
+    output_uids = (
+        output_uids.tolist() if hasattr(output_uids, "tolist") else list(output_uids)
+    )
+    reward_extra_info = (
+        reward_extra_info.tolist()
+        if hasattr(reward_extra_info, "tolist")
+        else list(reward_extra_info)
+    )
+    if len(output_uids) != output_samples or len(reward_extra_info) != output_samples:
+        raise ValueError(
+            "rollout metadata length mismatch: "
+            f"batch={output_samples}, uids={len(output_uids)}, "
+            f"reward_extra_info={len(reward_extra_info)}"
+        )
+
+    expected_uid_set = set(expected_uids)
+    counts = defaultdict(int)
+    trainable_counts = defaultdict(int)
+    clean_counts = defaultdict(int)
+    stage_progress_by_uid = defaultdict(list)
+    loss_mask = gen_batch_output.batch.get("loss_mask")
+    if loss_mask is not None and loss_mask.numel() != output_samples:
+        raise ValueError("loss_mask must contain one entry per rollout")
+    response_mask = gen_batch_output.batch.get("response_mask")
+    if response_mask is None and "responses" in gen_batch_output.batch:
+        response_mask = compute_response_mask(gen_batch_output)
+    for index, (uid, info) in enumerate(zip(output_uids, reward_extra_info)):
+        if uid not in expected_uid_set:
+            raise ValueError(f"unexpected rollout UID at index {index}: {uid!r}")
+        if not isinstance(info, dict) or "success" not in info:
+            raise ValueError(
+                "retry-until-clean-correct requires a 'success' flag for every "
+                f"rollout; missing at index {index}"
+            )
+        counts[uid] += 1
+        trainable = (
+            not bool(info.get("infrastructure_failure", False))
+            and (loss_mask is None or bool(loss_mask.reshape(-1)[index].item()))
+            and (
+                response_mask is None
+                or bool(response_mask[index].any().item())
+            )
+        )
+        if not trainable:
+            stats["masked_samples"] += 1
+            continue
+        trainable_counts[uid] += 1
+        clean_counts[uid] += int(bool(info["success"]))
+        if allow_stage_progress_mixed_groups:
+            required_stage_fields = (
+                "stage_progress",
+                "stage_correctness_eligible",
+            )
+            missing_stage_fields = [
+                field for field in required_stage_fields if field not in info
+            ]
+            if missing_stage_fields:
+                # Pre-evaluation failures (for example, a missing ModelNew class)
+                # legitimately have no StageSpec report. Keep them as zero-progress
+                # negatives instead of aborting the entire rollout batch.
+                stats["stage_metadata_missing_samples"] += 1
+                stage_progress_by_uid[uid].append(0.0)
+                continue
+            try:
+                stage_progress = float(info["stage_progress"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid stage_progress at rollout index {index}"
+                ) from exc
+            if not np.isfinite(stage_progress):
+                raise ValueError(f"non-finite stage_progress at rollout index {index}")
+            effective_stage_progress = (
+                min(max(stage_progress, 0.0), 1.0)
+                if bool(info["stage_correctness_eligible"])
+                else 0.0
+            )
+            stage_progress_by_uid[uid].append(effective_stage_progress)
+
+    incomplete_prompts = sum(counts[uid] != samples_per_prompt for uid in expected_uids)
+    unsolved_prompts = sum(clean_counts[uid] == 0 for uid in expected_uids)
+    all_clean_prompts = sum(
+        trainable_counts[uid] > 0 and clean_counts[uid] == trainable_counts[uid]
+        for uid in expected_uids
+    )
+    clean_mixed_prompts = {
+        uid for uid in expected_uids if 0 < clean_counts[uid] < trainable_counts[uid]
+    }
+    stage_progress_mixed_prompt_uids = set()
+    if allow_stage_progress_mixed_groups:
+        for uid in expected_uids:
+            progress_values = stage_progress_by_uid[uid]
+            if (
+                clean_counts[uid] == 0
+                and len(progress_values) == trainable_counts[uid]
+                and any(progress > 0.0 for progress in progress_values)
+                and max(progress_values, default=0.0)
+                - min(progress_values, default=0.0)
+                > 1e-8
+            ):
+                stage_progress_mixed_prompt_uids.add(uid)
+    admissible_prompts = len(clean_mixed_prompts | stage_progress_mixed_prompt_uids)
+    clean_correct_samples = sum(clean_counts.values())
+    stats.update(
+        {
+            "output_samples": output_samples,
+            "clean_correct_samples": clean_correct_samples,
+            "incomplete_prompts": incomplete_prompts,
+            "unsolved_prompts": unsolved_prompts,
+            "all_clean_prompts": all_clean_prompts,
+            "stage_progress_mixed_prompts": len(stage_progress_mixed_prompt_uids),
+            "admissible_prompts": admissible_prompts,
+        }
+    )
+    return incomplete_prompts == 0 and admissible_prompts == len(expected_uids), stats
+
+
+def slice_prompt_batch_dict(batch_dict, indices):
+    selected = DataProto.from_single_dict(batch_dict).select_idxs(
+        np.asarray(indices, dtype=np.int64)
+    )
+    return {**dict(selected.batch.items()), **selected.non_tensor_batch}
+
+
+def partition_rollout_prompt_groups(output, expected_uids, samples_per_prompt, allow_stage_progress=False):
+    output_uids = list(output.non_tensor_batch["uid"])
+    if len(output_uids) != len(output.batch) or set(output_uids) - set(expected_uids):
+        raise ValueError("parallel collection received mismatched or unexpected UIDs")
+    admitted, rejected, sample_indices = [], [], []
+    for index, uid in enumerate(expected_uids):
+        indices = [i for i, candidate_uid in enumerate(output_uids) if candidate_uid == uid]
+        group = output.select_idxs(np.asarray(indices, dtype=np.int64))
+        ready, _ = inspect_clean_correct_rollout_batch(
+            group, [uid], samples_per_prompt,
+            allow_stage_progress_mixed_groups=allow_stage_progress,
+        )
+        if ready:
+            admitted.append(index)
+            sample_indices.extend(indices)
+        else:
+            rejected.append(index)
+    return admitted, rejected, sorted(sample_indices)
+
+
+def should_defer_all_unsolved_before_final_retry(
+    retry_stats: Dict[str, int],
+    expected_prompt_count: int,
+    rollout_attempt: int,
+    max_retry_batches: int,
+    enabled: bool,
+) -> bool:
+    """Stop before the final candidate batch when every prompt is unsolved."""
+    if expected_prompt_count < 1:
+        raise ValueError(
+            f"expected_prompt_count must be positive, got {expected_prompt_count}"
+        )
+    return (
+        enabled
+        and max_retry_batches > 1
+        and rollout_attempt == max_retry_batches - 1
+        and retry_stats["incomplete_prompts"] == 0
+        and retry_stats["unsolved_prompts"] == expected_prompt_count
+    )
+
+
+def resolve_rollout_retry_schedule(
+    configured_samples_per_prompt: int,
+    target_group_size: int,
+    retry_enabled: bool,
+    max_retry_batches: int,
+    configured_schedule: Optional[Any],
+) -> Tuple[int, ...]:
+    """Resolve fixed or adaptive candidate counts for one prompt attempt."""
+    if configured_samples_per_prompt < target_group_size:
+        raise ValueError(
+            "sample oversampling count "
+            f"({configured_samples_per_prompt}) must be at least rollout.n "
+            f"({target_group_size})"
+        )
+    if max_retry_batches < 1:
+        raise ValueError(
+            f"max_retry_batches_per_prompt must be positive, got {max_retry_batches}"
+        )
+
+    if configured_schedule is None:
+        attempts = max_retry_batches if retry_enabled else 1
+        return (configured_samples_per_prompt,) * attempts
+    if not retry_enabled:
+        raise ValueError(
+            "retry_candidate_schedule requires "
+            "retry_same_prompt_until_clean_correct=true"
+        )
+
+    try:
+        schedule = tuple(int(value) for value in configured_schedule)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "retry_candidate_schedule must be a sequence of positive integers"
+        ) from exc
+    if not schedule or any(value < target_group_size for value in schedule):
+        raise ValueError(
+            "every retry_candidate_schedule batch must be at least rollout.n "
+            f"({target_group_size}), got {schedule}"
+        )
+    if len(schedule) != max_retry_batches:
+        raise ValueError(
+            "retry_candidate_schedule length must equal "
+            f"max_retry_batches_per_prompt: {len(schedule)} vs {max_retry_batches}"
+        )
+    if sum(schedule) != configured_samples_per_prompt:
+        raise ValueError(
+            "retry_candidate_schedule must sum to data.sample_oversampling_n: "
+            f"{sum(schedule)} vs {configured_samples_per_prompt}"
+        )
+    return schedule
+
+
+def repeat_batch_for_rollout_attempts(
+    batch: DataProto,
+    samples_per_attempt: list,
+    max_turns: int,
+) -> DataProto:
+    """Repeat prompts in the same attempt-major order as concatenated rollouts."""
+    if not samples_per_attempt or any(value < 1 for value in samples_per_attempt):
+        raise ValueError("samples_per_attempt must contain positive integers")
+    repeated = [
+        batch.repeat(repeat_times=value * max_turns, interleave=True)
+        for value in samples_per_attempt
+    ]
+    return repeated[0] if len(repeated) == 1 else DataProto.concat(repeated)
+
+
+@dataclass
+class DeferredRolloutBatch:
+    batch_dict: Dict[str, Any]
+    retry_after_step: int
+    deferral_count: int
+
+
+class HardPromptQueueScheduler:
+    """Interleave deferred hard prompts without dropping incoming data batches."""
+
+    def __init__(
+        self,
+        retry_interval_steps: int,
+        retry_hard_prompts: bool = True,
+        max_hard_attempts_per_effective_step: int = 1,
+        migrate_retry_interval_on_load: bool = False,
+    ):
+        if retry_interval_steps < 1:
+            raise ValueError(
+                "hard prompt retry interval must be positive, got "
+                f"{retry_interval_steps}"
+            )
+        self.retry_interval_steps = retry_interval_steps
+        self.retry_hard_prompts = bool(retry_hard_prompts)
+        if max_hard_attempts_per_effective_step < 1:
+            raise ValueError(
+                "max hard prompt attempts per effective step must be positive, got "
+                f"{max_hard_attempts_per_effective_step}"
+            )
+        self.max_hard_attempts_per_effective_step = int(
+            max_hard_attempts_per_effective_step
+        )
+        self.migrate_retry_interval_on_load = bool(migrate_retry_interval_on_load)
+        self._pending_fresh_batches = deque()
+        self._hard_batches = deque()
+        self._hard_batch_keys = set()
+        self._hard_attempt_step = None
+        self._hard_attempt_count = 0
+        self.last_retry_interval_migration = None
+
+    @staticmethod
+    def _batch_key(batch_dict: Dict[str, Any]) -> Tuple[str, ...]:
+        extra_info = batch_dict.get("extra_info")
+        if hasattr(extra_info, "tolist"):
+            extra_info = extra_info.tolist()
+        if isinstance(extra_info, dict):
+            extra_info = [extra_info]
+        if not isinstance(extra_info, (list, tuple)) or not extra_info:
+            raise ValueError(
+                "hard prompt batch requires non-empty extra_info with dataset UUIDs"
+            )
+
+        problem_uuids = tuple(
+            item.get("uuid") if isinstance(item, dict) else None for item in extra_info
+        )
+        if not all(
+            isinstance(problem_uuid, str) and problem_uuid
+            for problem_uuid in problem_uuids
+        ):
+            raise ValueError(
+                "every hard prompt batch item requires a non-empty extra_info.uuid"
+            )
+        return problem_uuids
+
+    @property
+    def pending_fresh_count(self) -> int:
+        return len(self._pending_fresh_batches)
+
+    @property
+    def hard_count(self) -> int:
+        return len(self._hard_batches)
+
+    def hard_attempt_count(self, global_step: int) -> int:
+        if self._hard_attempt_step != int(global_step):
+            return 0
+        return self._hard_attempt_count
+
+    def add_fresh(self, batch_dict: Dict[str, Any]) -> None:
+        self._pending_fresh_batches.append(batch_dict)
+
+    def pop_next(self, global_step: int) -> Tuple[Dict[str, Any], int, bool]:
+        if (
+            self.retry_hard_prompts
+            and self._hard_batches
+            and self._hard_batches[0].retry_after_step <= global_step
+            and self.hard_attempt_count(global_step)
+            < self.max_hard_attempts_per_effective_step
+        ):
+            deferred = self._hard_batches.popleft()
+            self._hard_batch_keys.remove(self._batch_key(deferred.batch_dict))
+            if self._hard_attempt_step != int(global_step):
+                self._hard_attempt_step = int(global_step)
+                self._hard_attempt_count = 0
+            self._hard_attempt_count += 1
+            return deferred.batch_dict, deferred.deferral_count, True
+        if not self._pending_fresh_batches:
+            raise RuntimeError("no fresh or due hard prompt batch is available")
+        return self._pending_fresh_batches.popleft(), 0, False
+
+    def defer(
+        self,
+        batch_dict: Dict[str, Any],
+        global_step: int,
+        previous_deferral_count: int,
+    ) -> DeferredRolloutBatch:
+        batch_key = self._batch_key(batch_dict)
+        next_retry_step = global_step + self.retry_interval_steps
+        next_deferral_count = previous_deferral_count + 1
+        if batch_key in self._hard_batch_keys:
+            for existing in self._hard_batches:
+                if self._batch_key(existing.batch_dict) == batch_key:
+                    existing.retry_after_step = min(
+                        existing.retry_after_step, next_retry_step
+                    )
+                    existing.deferral_count = max(
+                        existing.deferral_count, next_deferral_count
+                    )
+                    return existing
+            raise RuntimeError("hard prompt key index is inconsistent with the queue")
+
+        deferred = DeferredRolloutBatch(
+            batch_dict=batch_dict,
+            retry_after_step=next_retry_step,
+            deferral_count=next_deferral_count,
+        )
+        self._hard_batches.append(deferred)
+        self._hard_batch_keys.add(batch_key)
+        return deferred
+
+    def state_dict(self, global_step: int) -> Dict[str, Any]:
+        return {
+            "wr2_review": getattr(self, "wr2_review", None),
+            "format_version": HARD_PROMPT_QUEUE_STATE_VERSION,
+            "global_step": int(global_step),
+            "retry_interval_steps": self.retry_interval_steps,
+            "max_hard_attempts_per_effective_step": (
+                self.max_hard_attempts_per_effective_step
+            ),
+            "hard_attempt_step": self._hard_attempt_step,
+            "hard_attempt_count": self._hard_attempt_count,
+            "pending_fresh_batches": list(self._pending_fresh_batches),
+            "hard_batches": [
+                {
+                    "batch_dict": deferred.batch_dict,
+                    "retry_after_step": deferred.retry_after_step,
+                    "deferral_count": deferred.deferral_count,
+                }
+                for deferred in self._hard_batches
+            ],
+        }
+
+    def load_state_dict(self, state: Dict[str, Any], expected_global_step: int) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("hard prompt queue state must be a dictionary")
+        if state.get("format_version") != HARD_PROMPT_QUEUE_STATE_VERSION:
+            raise ValueError(
+                "unsupported hard prompt queue state version: "
+                f"{state.get('format_version')!r}"
+            )
+        if state.get("global_step") != int(expected_global_step):
+            raise ValueError(
+                "hard prompt queue checkpoint step mismatch: "
+                f"state={state.get('global_step')!r}, "
+                f"expected={int(expected_global_step)}"
+            )
+        saved_retry_interval = state.get("retry_interval_steps")
+        retry_interval_changed = saved_retry_interval != self.retry_interval_steps
+        if retry_interval_changed and not self.migrate_retry_interval_on_load:
+            raise ValueError(
+                "hard prompt queue retry interval mismatch: "
+                f"state={saved_retry_interval!r}, "
+                f"configured={self.retry_interval_steps}"
+            )
+        if retry_interval_changed:
+            if not isinstance(saved_retry_interval, int) or saved_retry_interval < 1:
+                raise ValueError(
+                    "saved hard prompt retry interval must be a positive integer, "
+                    f"got {saved_retry_interval!r}"
+                )
+            self.last_retry_interval_migration = (
+                saved_retry_interval,
+                self.retry_interval_steps,
+            )
+        else:
+            self.last_retry_interval_migration = None
+
+        hard_attempt_step = state.get("hard_attempt_step")
+        hard_attempt_count = state.get("hard_attempt_count", 0)
+        if hard_attempt_step is not None and not isinstance(hard_attempt_step, int):
+            raise TypeError("hard_attempt_step must be an integer or None")
+        if not isinstance(hard_attempt_count, int) or hard_attempt_count < 0:
+            raise ValueError("hard_attempt_count must be a non-negative integer")
+        if hard_attempt_step is None and hard_attempt_count != 0:
+            raise ValueError(
+                "hard_attempt_count must be zero when hard_attempt_step is None"
+            )
+
+        pending_fresh_batches = state.get("pending_fresh_batches")
+        hard_batches = state.get("hard_batches")
+        if not isinstance(pending_fresh_batches, list):
+            raise TypeError("pending_fresh_batches must be a list")
+        if not isinstance(hard_batches, list):
+            raise TypeError("hard_batches must be a list")
+
+        restored_hard_batches = []
+        restored_hard_batches_by_key = {}
+        for index, item in enumerate(hard_batches):
+            if not isinstance(item, dict):
+                raise TypeError(f"hard_batches[{index}] must be a dictionary")
+            batch_dict = item.get("batch_dict")
+            retry_after_step = item.get("retry_after_step")
+            deferral_count = item.get("deferral_count")
+            if not isinstance(batch_dict, dict):
+                raise TypeError(
+                    f"hard_batches[{index}].batch_dict must be a dictionary"
+                )
+            if not isinstance(retry_after_step, int):
+                raise TypeError(
+                    f"hard_batches[{index}].retry_after_step must be an integer"
+                )
+            if retry_interval_changed:
+                retry_after_step = max(
+                    retry_after_step,
+                    int(expected_global_step) + self.retry_interval_steps,
+                )
+            if not isinstance(deferral_count, int) or deferral_count < 1:
+                raise ValueError(
+                    f"hard_batches[{index}].deferral_count must be a positive integer"
+                )
+            batch_key = self._batch_key(batch_dict)
+            existing = restored_hard_batches_by_key.get(batch_key)
+            if existing is not None:
+                existing.retry_after_step = min(
+                    existing.retry_after_step, retry_after_step
+                )
+                existing.deferral_count = max(existing.deferral_count, deferral_count)
+                continue
+
+            restored = DeferredRolloutBatch(
+                batch_dict=batch_dict,
+                retry_after_step=retry_after_step,
+                deferral_count=deferral_count,
+            )
+            restored_hard_batches.append(restored)
+            restored_hard_batches_by_key[batch_key] = restored
+
+        if any(
+            not isinstance(batch_dict, dict) for batch_dict in pending_fresh_batches
+        ):
+            raise TypeError("every pending fresh batch must be a dictionary")
+        self._pending_fresh_batches = deque(pending_fresh_batches)
+        self.wr2_review = state.get("wr2_review")
+        self._hard_batches = deque(restored_hard_batches)
+        self._hard_batch_keys = set(restored_hard_batches_by_key)
+        self._hard_attempt_step = hard_attempt_step
+        self._hard_attempt_count = hard_attempt_count
+
+    def save(self, path: str, global_step: int) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary_path = f"{path}.tmp.{os.getpid()}"
+        try:
+            torch.save(self.state_dict(global_step), temporary_path)
+            os.replace(temporary_path, path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+
+    def load(self, path: str, expected_global_step: int) -> None:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        self.load_state_dict(state, expected_global_step)
+
+
 def apply_loss_mask_to_masks(data: DataProto) -> None:
     """Zero out response and attention masks for loss-masked samples.
 
@@ -83,9 +649,9 @@ def apply_loss_mask_to_masks(data: DataProto) -> None:
     computations downstream (e.g., log-prob evaluation) skip turns whose
     ``loss_mask`` is 0.
     """
-    assert (
-        "loss_mask" in data.batch
-    ), "Expected loss_mask in data batch to apply masking"
+    assert "loss_mask" in data.batch, (
+        "Expected loss_mask in data batch to apply masking"
+    )
 
     loss_mask = data.batch["loss_mask"]
     if loss_mask.dim() != 1:
@@ -225,12 +791,12 @@ def broadcast_last_turn_to_multi_turn(
             keys_to_broadcast.append(key)
 
     # Get response masks for all turns
-    assert (
-        "response_mask" in multi_turn_data.batch
-    ), "response_mask must be present in multi_turn_data for broadcasting"
-    assert (
-        "response_mask" in last_turn_data.batch
-    ), "response_mask must be present in last_turn_data for broadcasting"
+    assert "response_mask" in multi_turn_data.batch, (
+        "response_mask must be present in multi_turn_data for broadcasting"
+    )
+    assert "response_mask" in last_turn_data.batch, (
+        "response_mask must be present in last_turn_data for broadcasting"
+    )
 
     last_turn_response_mask = last_turn_data.batch["response_mask"]
     # Broadcast each missing key
@@ -249,9 +815,9 @@ def broadcast_last_turn_to_multi_turn(
                 .max()
                 .item()
             )
-            assert (
-                diff < 1e-10
-            ), f"Cannot broadcast value for key {key} because not all tokens share the same value"
+            assert diff < 1e-10, (
+                f"Cannot broadcast value for key {key} because not all tokens share the same value"
+            )
 
             values = last_turn_tensor[:, 0]  # (num_samples,)
             expanded_mask = multi_turn_response_mask.reshape(
@@ -285,13 +851,15 @@ def broadcast_last_turn_to_multi_turn(
         assert (
             hasattr(multi_turn_data, "non_tensor_batch")
             and multi_turn_data.non_tensor_batch is not None
-        ), "multi_turn_data must have non_tensor_batch if last_turn_data has non_tensor_batch"
+        ), (
+            "multi_turn_data must have non_tensor_batch if last_turn_data has non_tensor_batch"
+        )
 
         # Assert that all keys in last_turn_data already exist in multi_turn_data
         for key in last_turn_data.non_tensor_batch.keys():
-            assert (
-                key in multi_turn_data.non_tensor_batch
-            ), f"Non-tensor key '{key}' from last_turn_data must already exist in multi_turn_data"
+            assert key in multi_turn_data.non_tensor_batch, (
+                f"Non-tensor key '{key}' from last_turn_data must already exist in multi_turn_data"
+            )
 
     # Also update any meta_info if needed
     if hasattr(last_turn_data, "meta_info") and last_turn_data.meta_info:
@@ -342,6 +910,49 @@ def compute_rloo_advantages_for_metric_computation(
     return batch
 
 
+def _clamp_non_success_positive_advantages(data: DataProto) -> DataProto:
+    reward_extra_info = data.non_tensor_batch.get("reward_extra_info")
+    if reward_extra_info is None:
+        raise ValueError("non-success advantage clamping requires reward_extra_info")
+    reward_extra_info_list = (
+        reward_extra_info.tolist()
+        if hasattr(reward_extra_info, "tolist")
+        else list(reward_extra_info)
+    )
+    if len(reward_extra_info_list) != len(data.batch):
+        raise ValueError(
+            "reward_extra_info length must match the advantage batch: "
+            f"{len(reward_extra_info_list)} vs {len(data.batch)}"
+        )
+
+    success_flags = []
+    for index, info in enumerate(reward_extra_info_list):
+        if not isinstance(info, dict) or "success" not in info:
+            raise ValueError(
+                "non-success advantage clamping requires a 'success' flag "
+                f"for every rollout; missing at index {index}"
+            )
+        success_flags.append(bool(info["success"]))
+
+    advantages = data.batch["advantages"]
+    non_success = ~torch.tensor(
+        success_flags,
+        dtype=torch.bool,
+        device=advantages.device,
+    )
+    non_success = non_success.unsqueeze(-1).expand_as(advantages)
+    positive_non_success = non_success & (advantages > 0)
+    data.meta_info["non_success_positive_advantages_clamped"] = int(
+        positive_non_success.any(dim=-1).sum().item()
+    )
+    data.batch["advantages"] = torch.where(
+        positive_non_success,
+        torch.zeros_like(advantages),
+        advantages,
+    )
+    return data
+
+
 def compute_multi_turn_advantage(
     data: DataProto,
     max_turns,
@@ -353,6 +964,7 @@ def compute_multi_turn_advantage(
     use_multi_prompt_mvu=False,
     reward_shaping=False,
     unbiased_shaping=False,
+    clamp_non_success_positive_advantages=False,
 ):
     # Back-compatible with trainers that do not compute response mask in fit
     if "response_mask" not in data.batch.keys():
@@ -420,7 +1032,6 @@ def compute_multi_turn_advantage(
         data.meta_info["compare_mtrloo"] = True
 
     elif adv_estimator == "turn_independent_grpo":
-
         # Compute turn-level scores
         token_level_rewards = data.batch["token_level_rewards"]
         turn_rewards = token_level_rewards.sum(dim=-1)
@@ -878,7 +1489,9 @@ def compute_multi_turn_advantage(
     # Apply multi-prompt MVU weighting if enabled (works for ALL estimators)
     if use_multi_prompt_mvu:
         modified_advantages, variance_info = apply_variance_reduction(
-            data=data, use_batch_reweighting=False, use_multi_prompt_mvu=True,
+            data=data,
+            use_batch_reweighting=False,
+            use_multi_prompt_mvu=True,
         )
         data.batch["advantages"] = modified_advantages
 
@@ -897,6 +1510,9 @@ def compute_multi_turn_advantage(
         )
         data.batch["advantages"] = standardized_advantages
 
+    if clamp_non_success_positive_advantages:
+        data = _clamp_non_success_positive_advantages(data)
+
     return data
 
 
@@ -908,6 +1524,7 @@ def compute_advantage(
     num_repeat=1,
     batch_std=False,
     use_multi_prompt_mvu=False,
+    clamp_non_success_positive_advantages=False,
 ):
     # Store the original estimator name for tracking
     if isinstance(adv_estimator, str):
@@ -1079,7 +1696,9 @@ def compute_advantage(
     # Apply multi-prompt MVU weighting if enabled (works for ALL estimators)
     if use_multi_prompt_mvu:
         modified_advantages, variance_info = apply_variance_reduction(
-            data=data, use_batch_reweighting=False, use_multi_prompt_mvu=True,
+            data=data,
+            use_batch_reweighting=False,
+            use_multi_prompt_mvu=True,
         )
         data.batch["advantages"] = modified_advantages
 
@@ -1097,6 +1716,9 @@ def compute_advantage(
             data.batch["advantages"], response_mask
         )
         data.batch["advantages"] = standardized_advantages
+
+    if clamp_non_success_positive_advantages:
+        data = _clamp_non_success_positive_advantages(data)
 
     return data
 
@@ -1238,13 +1860,29 @@ class RayKernelTrainer(RayPPOTrainer):
         """Initialize the unified batch filter with appropriate configuration."""
         self.batch_filter = None
 
+        target_group_size = self.config.actor_rollout_ref.rollout.n
+        sample_oversampling_n = self.config.data.get("sample_oversampling_n", None)
+        rejection_sampling_config = self.config.get("rejection_sampling", {})
+        require_clean_correct_mixed_groups = rejection_sampling_config.get(
+            "require_clean_correct_mixed_groups", False
+        )
+        allow_stage_progress_mixed_groups = rejection_sampling_config.get(
+            "allow_stage_progress_mixed_groups", False
+        )
+
         # Check if we need the filter
         needs_filter = (
             self.config.data.get("prompt_oversampling_factor", 1.0) > 1.0
             or self.config.data.get("sample_oversampling_factor", 1.0) > 1.0
+            or (
+                sample_oversampling_n is not None
+                and int(sample_oversampling_n) > target_group_size
+            )
             or self.config.get("rejection_sampling", {}).get(
                 "enable_two_gate_filter", False
             )
+            or require_clean_correct_mixed_groups
+            or allow_stage_progress_mixed_groups
             or self.config.trainer.rejection_sample
             or self.config.trainer.get("remove_clip", False)
         )
@@ -1269,7 +1907,7 @@ class RayKernelTrainer(RayPPOTrainer):
                     "sample_selection_strategy", "efficiency_stochastic"
                 ),
                 # Group management
-                target_group_size=self.config.actor_rollout_ref.rollout.n,
+                target_group_size=target_group_size,
                 min_group_size=self.config.data.get(
                     "min_group_size", None
                 ),  # None = auto-set to target_group_size // 2 + 1
@@ -1285,6 +1923,8 @@ class RayKernelTrainer(RayPPOTrainer):
                 reject_low_variance_groups=self.config.trainer.get(
                     "rejection_sample", False
                 ),  # Only reject low variance when rejection_sample is True
+                require_clean_correct_mixed_groups=require_clean_correct_mixed_groups,
+                allow_stage_progress_mixed_groups=(allow_stage_progress_mixed_groups),
                 remove_clip=self.config.trainer.get(
                     "remove_clip", False
                 ),  # Whether to use remove_clip logic
@@ -1322,6 +1962,14 @@ class RayKernelTrainer(RayPPOTrainer):
             print(f"  Min group size: {filter_config.min_group_size}")
             print(
                 f"  Two-gate filter: {'Enabled' if filter_config.enable_two_gate_filter else 'Disabled'}"
+            )
+            print(
+                "  Clean-correct mixed-group gate: "
+                f"{'Enabled' if filter_config.require_clean_correct_mixed_groups else 'Disabled'}"
+            )
+            print(
+                "  Stage-progress mixed-group gate: "
+                f"{'Enabled' if filter_config.allow_stage_progress_mixed_groups else 'Disabled'}"
             )
 
         # Keep backward compatibility alias
@@ -1392,7 +2040,10 @@ class RayKernelTrainer(RayPPOTrainer):
         return buffer_batch
 
     def _load_from_buffer(
-        self, batch: DataProto, buffer_batch: Optional[DataProto], disable_buffer: bool,
+        self,
+        batch: DataProto,
+        buffer_batch: Optional[DataProto],
+        disable_buffer: bool,
     ) -> Tuple[DataProto, Optional[DataProto]]:
         """
         Load buffered samples back into the working batch if buffering is enabled.
@@ -1492,7 +2143,9 @@ class RayKernelTrainer(RayPPOTrainer):
             )
         assert self.train_dataset.truncation == self.config.data.get(
             "truncation", "error"
-        ), f'dataset truncation {self.train_dataset.truncation} must be the same as config {self.config.data.get("truncation", "error")}'
+        ), (
+            f"dataset truncation {self.train_dataset.truncation} must be the same as config {self.config.data.get('truncation', 'error')}"
+        )
 
         # use basic sampler for train dataloader
         if self.config.data.shuffle:
@@ -1504,7 +2157,12 @@ class RayKernelTrainer(RayPPOTrainer):
         else:
             base_sampler = SequentialSampler(data_source=self.train_dataset)
 
-        train_batch_size = self.config.data.train_batch_size
+        train_batch_size = resolve_rollout_collection_batch_size(self.config.data)
+        print(
+            "Rollout collection batch size: "
+            f"{train_batch_size}; update batch size: "
+            f"{self.config.data.train_batch_size}"
+        )
         world_size = self.config.trainer.nnodes * self.config.trainer.n_gpus_per_node
         rollout_n = getattr(self.config.actor_rollout_ref.rollout, "n", None)
 
@@ -1567,7 +2225,7 @@ class RayKernelTrainer(RayPPOTrainer):
                 total_trajectories = num_prompts * rollout_n
                 # Note: The sampler will validate and raise its own error, but we provide
                 # additional context here about rollout_n that the sampler doesn't have
-                print(f"\n{'='*60}")
+                print(f"\n{'=' * 60}")
                 print(f"Configuration Warning for RefreshSolveRateSampler:")
                 print(
                     f"  Number of prompts = {train_batch_size} * {oversampling_factor} = {num_prompts}"
@@ -1576,12 +2234,12 @@ class RayKernelTrainer(RayPPOTrainer):
                 print(
                     f"  After rollout (n={rollout_n}): {total_trajectories} total trajectories"
                 )
-                print(f"  ({total_trajectories/world_size:.1f} trajectories per GPU)")
+                print(f"  ({total_trajectories / world_size:.1f} trajectories per GPU)")
                 print(
                     f"\nThe sampler requires num_prompts >= world_size, so it will fail."
                 )
                 print(f"Suggested oversampling_factor >= {min_oversampling:.1f}")
-                print(f"{'='*60}\n")
+                print(f"{'=' * 60}\n")
 
             batch_sampler = RefreshSolveRateSampler(
                 dataset=self.train_dataset,
@@ -1662,7 +2320,8 @@ class RayKernelTrainer(RayPPOTrainer):
             sample_size=self.config.data.val_sample_size,
             apply_chat_template=self.config.data.apply_chat_template,
             return_raw_chat=self.config.data.get("return_raw_chat", False),
-            truncation="error",
+            truncation=self.config.data.get("truncation", "error"),
+            filter_overlong_prompts=self.config.data.filter_overlong_prompts,
             system_prompt_config=self.config.data.get("system_prompt_config", None),
         )
         self.val_dataloader = StatefulDataLoader(
@@ -1676,9 +2335,9 @@ class RayKernelTrainer(RayPPOTrainer):
         )
 
         assert len(self.train_dataloader) >= 1
-        assert (
-            len(self.val_dataloader) == 1
-        ), "Validation dataloader must have a single batch, which inference engines will schedule the memory themselves."
+        assert len(self.val_dataloader) == 1, (
+            "Validation dataloader must have a single batch, which inference engines will schedule the memory themselves."
+        )
 
         print(f"Size of train dataloader: {len(self.train_dataloader)}")
 
@@ -1779,9 +2438,9 @@ class RayKernelTrainer(RayPPOTrainer):
                 config=self.config.actor_rollout_ref,
                 role="actor_rollout",
             )
-            self.resource_pool_to_cls[resource_pool][
-                "actor_rollout"
-            ] = actor_rollout_cls
+            self.resource_pool_to_cls[resource_pool]["actor_rollout"] = (
+                actor_rollout_cls
+            )
         else:
             raise NotImplementedError
 
@@ -1878,11 +2537,26 @@ class RayKernelTrainer(RayPPOTrainer):
         self.max_world_size = max_world_size
 
     def _save_checkpoint(self):
-        super()._save_checkpoint()
-
         local_global_step_folder = os.path.join(
             self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
         )
+        hard_prompt_scheduler = getattr(self, "_hard_prompt_scheduler", None)
+        if hard_prompt_scheduler is None:
+            raise RuntimeError(
+                "hard prompt queue scheduler must be initialized before checkpointing"
+            )
+        hard_prompt_queue_path = os.path.join(
+            local_global_step_folder, HARD_PROMPT_QUEUE_STATE_FILE
+        )
+        hard_prompt_scheduler.save(hard_prompt_queue_path, self.global_steps)
+        print(
+            "Hard prompt queue state saved to "
+            f"{hard_prompt_queue_path}: hard={hard_prompt_scheduler.hard_count}, "
+            f"pending_fresh={hard_prompt_scheduler.pending_fresh_count}"
+        )
+
+        super()._save_checkpoint()
+
         # save sampler state if using RefreshSolveRateSampler
         if hasattr(self.train_dataloader, "batch_sampler") and hasattr(
             self.train_dataloader.batch_sampler, "save_state"
@@ -1896,9 +2570,12 @@ class RayKernelTrainer(RayPPOTrainer):
     def _load_checkpoint(self):
         super()._load_checkpoint()
 
+        if self.config.trainer.resume_mode == "disable":
+            return 0
+
         # load from hdfs
         if self.config.trainer.default_hdfs_dir is not None:
-            NotImplementedError("load from hdfs is not implemented yet")
+            raise NotImplementedError("load from hdfs is not implemented yet")
         else:
             checkpoint_folder = (
                 self.config.trainer.default_local_dir
@@ -1915,20 +2592,46 @@ class RayKernelTrainer(RayPPOTrainer):
             if global_step_folder is None:
                 print("Training from scratch")
                 return 0
+        elif self.config.trainer.resume_mode == "resume_path":
+            assert isinstance(self.config.trainer.resume_from_path, str), (
+                "resume ckpt must be str type"
+            )
+            assert "global_step_" in self.config.trainer.resume_from_path, (
+                "resume ckpt must specify the global_steps"
+            )
+            global_step_folder = self.config.trainer.resume_from_path
+            if not os.path.isabs(global_step_folder):
+                working_dir = os.getcwd()
+                global_step_folder = os.path.join(working_dir, global_step_folder)
+
+        hard_prompt_scheduler = getattr(self, "_hard_prompt_scheduler", None)
+        if hard_prompt_scheduler is None:
+            raise RuntimeError(
+                "hard prompt queue scheduler must be initialized before checkpoint loading"
+            )
+        hard_prompt_queue_path = os.path.join(
+            global_step_folder, HARD_PROMPT_QUEUE_STATE_FILE
+        )
+        if os.path.exists(hard_prompt_queue_path):
+            hard_prompt_scheduler.load(hard_prompt_queue_path, self.global_steps)
+            migration = hard_prompt_scheduler.last_retry_interval_migration
+            if migration is not None:
+                print(
+                    "Hard prompt queue retry interval migrated from "
+                    f"{migration[0]} to {migration[1]}; all restored hard prompts "
+                    f"are deferred until at least step "
+                    f"{self.global_steps + migration[1]}"
+                )
+            print(
+                "Hard prompt queue state loaded from "
+                f"{hard_prompt_queue_path}: hard={hard_prompt_scheduler.hard_count}, "
+                f"pending_fresh={hard_prompt_scheduler.pending_fresh_count}"
+            )
         else:
-            if not (
-                self.config.trainer.resume_from_path and global_step_folder is not None
-            ):
-                assert isinstance(
-                    self.config.trainer.resume_from_path, str
-                ), "resume ckpt must be str type"
-                assert (
-                    "global_step_" in self.config.trainer.resume_from_path
-                ), "resume ckpt must specify the global_steps"
-                global_step_folder = self.config.trainer.resume_from_path
-                if not os.path.isabs(global_step_folder):
-                    working_dir = os.getcwd()
-                    global_step_folder = os.path.join(working_dir, global_step_folder)
+            print(
+                "Warning: No hard prompt queue state found at "
+                f"{hard_prompt_queue_path}; starting with an empty hard queue"
+            )
 
         # load sampler state if using RefreshSolveRateSampler
         if hasattr(self.train_dataloader, "batch_sampler") and hasattr(
@@ -1949,11 +2652,26 @@ class RayKernelTrainer(RayPPOTrainer):
         self.max_world_size = self._get_max_world_size()
 
     def _save_checkpoint(self):
-        super()._save_checkpoint()
-
         local_global_step_folder = os.path.join(
             self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
         )
+        hard_prompt_scheduler = getattr(self, "_hard_prompt_scheduler", None)
+        if hard_prompt_scheduler is None:
+            raise RuntimeError(
+                "hard prompt queue scheduler must be initialized before checkpointing"
+            )
+        hard_prompt_queue_path = os.path.join(
+            local_global_step_folder, HARD_PROMPT_QUEUE_STATE_FILE
+        )
+        hard_prompt_scheduler.save(hard_prompt_queue_path, self.global_steps)
+        print(
+            "Hard prompt queue state saved to "
+            f"{hard_prompt_queue_path}: hard={hard_prompt_scheduler.hard_count}, "
+            f"pending_fresh={hard_prompt_scheduler.pending_fresh_count}"
+        )
+
+        super()._save_checkpoint()
+
         # save sampler state if using RefreshSolveRateSampler
         if hasattr(self.train_dataloader, "batch_sampler") and hasattr(
             self.train_dataloader.batch_sampler, "save_state"
@@ -1967,9 +2685,12 @@ class RayKernelTrainer(RayPPOTrainer):
     def _load_checkpoint(self):
         super()._load_checkpoint()
 
+        if self.config.trainer.resume_mode == "disable":
+            return 0
+
         # load from hdfs
         if self.config.trainer.default_hdfs_dir is not None:
-            NotImplementedError("load from hdfs is not implemented yet")
+            raise NotImplementedError("load from hdfs is not implemented yet")
         else:
             checkpoint_folder = (
                 self.config.trainer.default_local_dir
@@ -1986,20 +2707,38 @@ class RayKernelTrainer(RayPPOTrainer):
             if global_step_folder is None:
                 print("Training from scratch")
                 return 0
+        elif self.config.trainer.resume_mode == "resume_path":
+            assert isinstance(self.config.trainer.resume_from_path, str), (
+                "resume ckpt must be str type"
+            )
+            assert "global_step_" in self.config.trainer.resume_from_path, (
+                "resume ckpt must specify the global_steps"
+            )
+            global_step_folder = self.config.trainer.resume_from_path
+            if not os.path.isabs(global_step_folder):
+                working_dir = os.getcwd()
+                global_step_folder = os.path.join(working_dir, global_step_folder)
+
+        hard_prompt_scheduler = getattr(self, "_hard_prompt_scheduler", None)
+        if hard_prompt_scheduler is None:
+            raise RuntimeError(
+                "hard prompt queue scheduler must be initialized before checkpoint loading"
+            )
+        hard_prompt_queue_path = os.path.join(
+            global_step_folder, HARD_PROMPT_QUEUE_STATE_FILE
+        )
+        if os.path.exists(hard_prompt_queue_path):
+            hard_prompt_scheduler.load(hard_prompt_queue_path, self.global_steps)
+            print(
+                "Hard prompt queue state loaded from "
+                f"{hard_prompt_queue_path}: hard={hard_prompt_scheduler.hard_count}, "
+                f"pending_fresh={hard_prompt_scheduler.pending_fresh_count}"
+            )
         else:
-            if not (
-                self.config.trainer.resume_from_path and global_step_folder is not None
-            ):
-                assert isinstance(
-                    self.config.trainer.resume_from_path, str
-                ), "resume ckpt must be str type"
-                assert (
-                    "global_step_" in self.config.trainer.resume_from_path
-                ), "resume ckpt must specify the global_steps"
-                global_step_folder = self.config.trainer.resume_from_path
-                if not os.path.isabs(global_step_folder):
-                    working_dir = os.getcwd()
-                    global_step_folder = os.path.join(working_dir, global_step_folder)
+            print(
+                "Warning: No hard prompt queue state found at "
+                f"{hard_prompt_queue_path}; starting with an empty hard queue"
+            )
 
         # load sampler state if using RefreshSolveRateSampler
         if hasattr(self.train_dataloader, "batch_sampler") and hasattr(
@@ -2019,7 +2758,8 @@ class RayKernelTrainer(RayPPOTrainer):
             from verl_patch.experimental.agent_loop.agent_loop import AgentLoopManager
 
             self.async_rollout_manager = AgentLoopManager(
-                config=self.config, worker_group=self.actor_rollout_wg,
+                config=self.config,
+                worker_group=self.actor_rollout_wg,
             )
 
     def compute_pass_at_k(self, results: list[list[bool]], k: int):
@@ -2191,12 +2931,12 @@ class RayKernelTrainer(RayPPOTrainer):
                 "reward_model" in test_batch.non_tensor_batch
                 and self.async_rollout_mode
             ):
-                test_gen_batch.non_tensor_batch[
-                    "reward_model"
-                ] = test_batch.non_tensor_batch["reward_model"]
-                test_gen_batch.non_tensor_batch[
-                    "data_source"
-                ] = test_batch.non_tensor_batch["data_source"]
+                test_gen_batch.non_tensor_batch["reward_model"] = (
+                    test_batch.non_tensor_batch["reward_model"]
+                )
+                test_gen_batch.non_tensor_batch["data_source"] = (
+                    test_batch.non_tensor_batch["data_source"]
+                )
 
             test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(
                 test_gen_batch, self.actor_rollout_wg.world_size
@@ -2207,8 +2947,8 @@ class RayKernelTrainer(RayPPOTrainer):
                 )
             else:
                 self.async_rollout_manager.wake_up()
-                test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(
-                    test_gen_batch_padded
+                test_output_gen_batch_padded = (
+                    self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
                 )
                 self.async_rollout_manager.sleep()
 
@@ -2235,9 +2975,9 @@ class RayKernelTrainer(RayPPOTrainer):
                     test_batch.non_tensor_batch["uid"]
                     == test_output_gen_batch.non_tensor_batch["uid"]
                 )
-                test_batch.non_tensor_batch[
-                    "uid"
-                ] = test_output_gen_batch.non_tensor_batch["uid"]
+                test_batch.non_tensor_batch["uid"] = (
+                    test_output_gen_batch.non_tensor_batch["uid"]
+                )
 
             # Build sample_inputs and sample_outputs
             if self.config.actor_rollout_ref.rollout.multi_turn.enable:
@@ -2530,9 +3270,9 @@ class RayKernelTrainer(RayPPOTrainer):
                     extra_rewards_per_sample, k=k_val
                 )
                 print(f"[extra:{key}]pass_at_k_rate:", extra_pass_at_k_rate)
-                metric_dict[
-                    f"val/test_score_extra/{key}_pass@{k_val}"
-                ] = extra_pass_at_k_rate
+                metric_dict[f"val/test_score_extra/{key}_pass@{k_val}"] = (
+                    extra_pass_at_k_rate
+                )
 
         metric_dict["val/batch/rollout_timeout_samples"] = sum(async_rollout_diffs)
 
@@ -2611,7 +3351,6 @@ class RayKernelTrainer(RayPPOTrainer):
         # Apply coverage-based rejection sampling (only for correct samples)
         coverage_metrics = {}
         if coverage_rs is not None and "reward_extra_info" in batch.non_tensor_batch:
-
             # Collect coverage data from reward_extra_info
             device = batch.batch["response_mask"].device
             batch_size = batch.batch["response_mask"].shape[0] // max_turns
@@ -2644,7 +3383,6 @@ class RayKernelTrainer(RayPPOTrainer):
             performance = torch.tensor(
                 performance_list, dtype=torch.float32, device=device
             )  # (batch_size * max_turns,)
-
 
             # Apply coverage-based rejection sampling
             modified_response_mask, coverage_metrics = compute_coverage_rejection_mask(
@@ -2696,6 +3434,140 @@ class RayKernelTrainer(RayPPOTrainer):
         all_metrics = {**rollout_metrics, **coverage_metrics}
         return batch, all_metrics, quality_metrics
 
+    def _collect_staged_prompt_groups(self, batch_dict, batch, gen_batch,
+                                      fresh_iterator, capacity):
+        scheduler = self._hard_prompt_scheduler
+        trace = Path(self.config.rejection_sampling.staged_collection_trace)
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace_lock = threading.Lock()
+
+        def descriptor(source, prompt_batch=None, generation=None):
+            if prompt_batch is None:
+                prompt_batch = DataProto.from_single_dict(source)
+                if "multi_modal_inputs" in prompt_batch.non_tensor_batch:
+                    raise ValueError("Staged collection supports text-only kernel problems")
+                prompt_batch.non_tensor_batch["uid"] = np.array(
+                    [f"batch_{self.global_steps}_example_{uuid4().hex}"], dtype=object,
+                )
+                keys = ["raw_prompt_ids", "uid"]
+                keys.extend(k for k in ("raw_prompt", "tools_kwargs") if k in prompt_batch.non_tensor_batch)
+                generation = prompt_batch.pop(
+                    batch_keys=["input_ids", "attention_mask", "position_ids"],
+                    non_tensor_batch_keys=keys,
+                )
+                for key in ("reward_model", "data_source"):
+                    if key in prompt_batch.non_tensor_batch:
+                        generation.non_tensor_batch[key] = prompt_batch.non_tensor_batch[key]
+            prompt_batch.non_tensor_batch["uid"] = generation.non_tensor_batch["uid"].copy()
+            generation.meta_info = {**generation.meta_info, "global_step": self.global_steps}
+            return dict(source=source, batch=prompt_batch, generation=generation,
+                        uid=str(generation.non_tensor_batch["uid"][0]),
+                        dataset_key=scheduler._batch_key(source))
+
+        initial = [descriptor(slice_prompt_batch_dict(batch_dict, [i]),
+                              batch.select_idxs(np.array([i])),
+                              gen_batch.select_idxs(np.array([i])))
+                   for i in range(len(batch.batch))]
+
+        from kernel.wr2_review import Review, pull
+        from kernel.runnable_slot import Practice, enabled
+        practice = bool(self.global_steps % 2 and enabled())
+        review = Review(scheduler.wr2_review, self.global_steps)
+        if practice:
+            review = Practice(scheduler.wr2_review, self.global_steps)
+        def fetch_next():
+            result = pull(scheduler, fresh_iterator, self.global_steps, 1, slice_prompt_batch_dict)
+            return None if result is None else descriptor(result[0])
+
+        def review_next():
+            idx = review.propose()
+            if idx is None:
+                return None
+            item = (self._practice_dataset if practice else self._review_dataset)[idx]
+            p = descriptor(self.train_dataloader.collate_fn([item]))
+            assert p["dataset_key"] == (review.rows[idx]["uid"],)
+            p["review_index"] = idx
+            return p
+
+        def generate(prompt, count, attempt):
+            request = deepcopy(prompt["generation"])
+            request.meta_info.update(n=count, rollout_retry_attempt=attempt)
+            return self.async_rollout_manager.generate_sequences(request)
+
+        def inspect(output, prompt, cumulative):
+            try:
+                from kernel.wr2_bn_measure import record
+                measured = prompt
+                if practice and "review_index" in prompt:
+                    measured = {k:v for k,v in prompt.items() if k != "review_index"}
+                record(measured, output, self.global_steps, cumulative)
+            except Exception as exc:
+                print("WR2 BN observation missed", self.global_steps, prompt["uid"], repr(exc), flush=True)
+            ready, stats = inspect_clean_correct_rollout_batch(
+                output, [prompt["uid"]], cumulative,
+                allow_stage_progress_mixed_groups=bool(
+                    self.config.rejection_sampling.allow_stage_progress_mixed_groups),
+            )
+            # A contrast with fewer than eight usable responses cannot fill an RLOO group.
+            usable = stats["output_samples"] - stats["masked_samples"]
+            accepted = ready and usable >= int(self.config.actor_rollout_ref.rollout.n)
+            if "review_index" in prompt:
+                accepted = bool(accepted and stats["output_samples"] == 16 and not stats["masked_samples"]
+                                and 1 <= stats["clean_correct_samples"] <= 11)
+                if practice:
+                    accepted = review.assess(prompt["review_index"], stats, accepted,
+                        output.non_tensor_batch["reward_extra_info"])
+                else:
+                    review.observe(prompt["review_index"], stats, accepted)
+            return accepted, stats
+
+        def concat(first, second):
+            if first is None:
+                return second
+            if second is None:
+                return first
+            return DataProto.concat([first, second])
+
+        def defer(prompt):
+            scheduler.defer(prompt["source"], self.global_steps, 0)
+
+        def emit(event, prompt, **fields):
+            record = dict(event=event, policy_step=self.global_steps, wall_time=time.time(),
+                          prompt_uid=prompt["uid"], dataset_key=prompt["dataset_key"],
+                          bn_review=not practice and "review_index" in prompt,
+                          runnable_practice=practice and "review_index" in prompt, **fields)
+            with trace_lock, trace.open("a") as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+
+        self.async_rollout_manager.set_keep_warm(True)
+        self.async_rollout_manager.wake_up()
+        try:
+            retained, totals = collect_staged_prompts(
+                initial, capacity=capacity, fetch_next=fetch_next, review_next=review_next,
+                schedule=tuple(self.config.rejection_sampling.retry_candidate_schedule),
+                generate=generate, inspect=inspect, concat=concat, defer=defer, emit=emit,
+            )
+        finally:
+            self.async_rollout_manager.set_keep_warm(False)
+            self.async_rollout_manager.sleep()
+        print(f"[Staged collection] step={self.global_steps} "
+              + " ".join(f"{key}={value}" for key, value in totals.items())
+              + f" hard_queue={scheduler.hard_count}", flush=True)
+        assert len(retained)==4 and sum("review_index" in r.prompt for r in retained)==review.accepted
+        if not retained:
+            return None, None, totals
+        combined_output = DataProto.concat([result.output for result in retained])
+        if "sample_indices" in combined_output.batch:
+            # Every RPC numbers its own samples from zero; restore unique turn1 sample IDs.
+            combined_output.batch["sample_indices"] = torch.arange(
+                len(combined_output.batch), dtype=torch.long,
+                device=combined_output.batch["sample_indices"].device,
+            )
+        return (
+            DataProto.concat([result.prompt["batch"] for result in retained]),
+            combined_output, totals,
+        )
+
     def fit(self):
         """
         The training loop of PPO.
@@ -2714,6 +3586,70 @@ class RayKernelTrainer(RayPPOTrainer):
         )
 
         self.global_steps = 0
+
+        rejection_sampling_config = self.config.get("rejection_sampling", {})
+        retry_until_clean_correct = rejection_sampling_config.get(
+            "retry_same_prompt_until_clean_correct", False
+        )
+        allow_stage_progress_mixed_groups = bool(
+            rejection_sampling_config.get("allow_stage_progress_mixed_groups", False)
+        )
+        max_rollout_retry_batches = int(
+            rejection_sampling_config.get("max_retry_batches_per_prompt", 8)
+        )
+        if max_rollout_retry_batches < 1:
+            raise ValueError(
+                "max_retry_batches_per_prompt must be positive, got "
+                f"{max_rollout_retry_batches}"
+            )
+        configured_retry_candidate_schedule = rejection_sampling_config.get(
+            "retry_candidate_schedule", None
+        )
+        independent_prompt_admission = bool(
+            rejection_sampling_config.get("independent_prompt_admission", False)
+        )
+        staged_prompt_collection = bool(
+            rejection_sampling_config.get("staged_prompt_collection", False)
+        )
+        if independent_prompt_admission and (
+            not retry_until_clean_correct
+            or (max_rollout_retry_batches != 1 and not staged_prompt_collection)
+            or rejection_sampling_config.get("retry_hard_prompts", True)
+            or self.config.actor_rollout_ref.rollout.multi_turn.max_user_turns != 1
+        ):
+            raise ValueError("independent admission requires one-attempt turn1 collection and archive-only hard queue")
+        if staged_prompt_collection and (
+            not independent_prompt_admission or not self.async_rollout_mode
+            or max_rollout_retry_batches not in (2, 3)
+            or list(configured_retry_candidate_schedule or []) != [16] * max_rollout_retry_batches
+            or int(self.config.actor_rollout_ref.rollout.n) != 8
+            or int(self.config.data.train_batch_size) != 4
+            or int(self.config.data.gen_batch_size) != 4
+        ):
+            raise ValueError("Staged collection requires batch4/gen4, two or three waves of 16,n8 async")
+        defer_all_unsolved_before_final_retry = bool(
+            rejection_sampling_config.get(
+                "defer_all_unsolved_before_final_retry", False
+            )
+        )
+        self._hard_prompt_scheduler = HardPromptQueueScheduler(
+            retry_interval_steps=int(
+                rejection_sampling_config.get("hard_prompt_retry_interval_steps", 50)
+            ),
+            retry_hard_prompts=bool(
+                rejection_sampling_config.get("retry_hard_prompts", True)
+            ),
+            max_hard_attempts_per_effective_step=int(
+                rejection_sampling_config.get(
+                    "max_hard_prompt_attempts_per_effective_step", 1
+                )
+            ),
+            migrate_retry_interval_on_load=bool(
+                rejection_sampling_config.get(
+                    "migrate_hard_prompt_retry_interval_on_resume", False
+                )
+            ),
+        )
 
         # Initialize early stopping variables
         self.best_val_score = None
@@ -2737,6 +3673,17 @@ class RayKernelTrainer(RayPPOTrainer):
 
         # load checkpoint before doing anything
         self._load_checkpoint()
+        wr2_root = Path(self.config.trainer.default_local_dir)
+        from kernel.small_policy import RUN as slot_root
+        if wr2_root != slot_root / "checkpoints":
+            raise RuntimeError("Isolated WR2 run only")
+        if len(self.train_dataset) != 81287 or self.global_steps < 6950:
+            raise RuntimeError("Wrong full-pool data filter or checkpoint")
+        if self.global_steps == 6950:
+            if self._hard_prompt_scheduler.hard_count or self._hard_prompt_scheduler.pending_fresh_count:
+                raise RuntimeError("BN queues must not cross the dataset boundary")
+            if self.train_dataloader.state_dict()["_num_yielded"] != 0:
+                raise RuntimeError("Expected a fresh WR2 sampler")
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
@@ -2774,11 +3721,40 @@ class RayKernelTrainer(RayPPOTrainer):
         # temp buffer if we skip batch
         buffer_batch = None
 
+        hard_prompt_scheduler = self._hard_prompt_scheduler
+
+        from kernel.wr2_review import review_dataset, starts
+        assert staged_prompt_collection and independent_prompt_admission
+        self._review_dataset = review_dataset(self)
+        from kernel.runnable_slot import dataset as practice_dataset, enabled
+        self._practice_dataset = practice_dataset(self) if enabled() else None
         for _ in range(self.config.trainer.total_epochs):
-            for batch_dict in self.train_dataloader:
+            fresh_iterator = iter(self.train_dataloader)
+            for batch_dict, hard_prompt_deferral_count, is_hard_prompt_retry in starts(
+                hard_prompt_scheduler, fresh_iterator, lambda:self.global_steps, slice_prompt_batch_dict
+            ):
                 metrics = {}
                 timing_raw = {}
 
+                metrics["batch/is_hard_prompt_retry"] = float(is_hard_prompt_retry)
+                metrics["batch/hard_prompt_attempts_this_effective_step"] = float(
+                    hard_prompt_scheduler.hard_attempt_count(self.global_steps)
+                )
+
+                if independent_prompt_admission:
+                    buffered_groups = (
+                        len(set(buffer_batch.non_tensor_batch["uid"]))
+                        if buffer_batch is not None else 0
+                    )
+                    capacity = int(self.config.data.train_batch_size) - buffered_groups
+                    if capacity < 1:
+                        raise ValueError("full update buffer must be consumed before collecting new prompts")
+                    count = len(DataProto.from_single_dict(batch_dict).batch)
+                    if count > capacity:
+                        hard_prompt_scheduler.add_fresh(
+                            slice_prompt_batch_dict(batch_dict, list(range(capacity, count)))
+                        )
+                        batch_dict = slice_prompt_batch_dict(batch_dict, list(range(capacity)))
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
 
                 # (TODO) Qian: previously we set uid as batch_x_sample_i, but it is not unique if we have buffer.
@@ -2816,21 +3792,30 @@ class RayKernelTrainer(RayPPOTrainer):
                         non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                     )
 
-                    # Apply sample-level oversampling by modifying generation parameters
-                    target_n = self.config.actor_rollout_ref.rollout.n
-                    sample_oversampling_factor = self.config.data.get(
-                        "sample_oversampling_factor", 1.0
-                    )
+                # Generate extra samples, then filter back to target_n before advantage computation.
+                target_n = self.config.actor_rollout_ref.rollout.n
+                sample_oversampling_n = self.config.data.get(
+                    "sample_oversampling_n", None
+                )
+                sample_oversampling_factor = self.config.data.get(
+                    "sample_oversampling_factor", 1.0
+                )
+                if sample_oversampling_n is not None:
+                    actual_n = int(sample_oversampling_n)
+                else:
                     actual_n = int(target_n * sample_oversampling_factor)
-                    gen_batch.meta_info["n"] = actual_n
+                rollout_retry_schedule = resolve_rollout_retry_schedule(
+                    configured_samples_per_prompt=actual_n,
+                    target_group_size=target_n,
+                    retry_enabled=retry_until_clean_correct,
+                    max_retry_batches=max_rollout_retry_batches,
+                    configured_schedule=configured_retry_candidate_schedule,
+                )
 
-                    # Pass the oversampled n value through meta_info
-                    if sample_oversampling_factor != 1.0:
-                        metrics[
-                            "batch/sample_oversampling_factor"
-                        ] = sample_oversampling_factor
-                        metrics["batch/samples_per_prompt_generated"] = actual_n
-                        metrics["batch/samples_per_prompt_target"] = target_n
+                if actual_n != target_n:
+                    metrics["batch/sample_oversampling_factor"] = actual_n / target_n
+                    metrics["batch/samples_per_prompt_generation_cap"] = actual_n
+                    metrics["batch/samples_per_prompt_target"] = target_n
 
                 is_last_step = self.global_steps >= self.total_training_steps
 
@@ -2858,18 +3843,231 @@ class RayKernelTrainer(RayPPOTrainer):
                 with _timer("step", timing_raw):
                     # generate a batch
                     with _timer("gen", timing_raw):
-                        # Pass global_step through meta_info for logfire logging
+                        if retry_until_clean_correct and max_turns != 1:
+                            raise ValueError(
+                                "retry_same_prompt_until_clean_correct currently "
+                                "supports max_turns=1 only"
+                            )
+
+                        expected_rollout_uids = (
+                            gen_batch.non_tensor_batch["uid"].tolist()
+                            if hasattr(gen_batch.non_tensor_batch["uid"], "tolist")
+                            else list(gen_batch.non_tensor_batch["uid"])
+                        )
+                        rollout_attempt = 0
+                        rollout_candidates_generated = 0
+                        rollout_deferred_to_hard_queue = False
+                        rollout_deferred_all_unsolved_early = False
+                        rollout_attempt_sample_counts = []
+                        accumulated_gen_batch_output = None
+
+                        # Pass global_step through meta_info for logfire logging.
                         gen_batch.meta_info["global_step"] = self.global_steps
-                        if not self.async_rollout_mode:
-                            gen_batch_output = self.actor_rollout_wg.generate_sequences(
-                                gen_batch
+                        if staged_prompt_collection:
+                            batch, gen_batch_output, staged_stats = self._collect_staged_prompt_groups(
+                                batch_dict, batch, gen_batch, fresh_iterator,
+                                int(self.config.data.train_batch_size) - buffered_groups,
                             )
-                        else:
-                            self.async_rollout_manager.wake_up()
-                            gen_batch_output = self.async_rollout_manager.generate_sequences(
-                                gen_batch
+                            rollout_deferred_to_hard_queue = gen_batch_output is None
+                            rollout_candidates_generated = staged_stats["candidates"]
+                            rollout_attempt = (3 if staged_stats.get("attempted_at48") else
+                                               2 if staged_stats["attempts"] > staged_stats["prompts"] else 1)
+                            actual_n = sum(rollout_retry_schedule)
+                            metrics.update({f"batch/staged_{key}": value for key, value in staged_stats.items()})
+                            if batch is not None:
+                                expected_rollout_uids = list(batch.non_tensor_batch["uid"])
+                        while not staged_prompt_collection:
+                            rollout_attempt += 1
+                            attempt_n = rollout_retry_schedule[rollout_attempt - 1]
+                            rollout_attempt_sample_counts.append(attempt_n)
+                            gen_batch.meta_info["n"] = attempt_n
+                            gen_batch.meta_info["rollout_retry_attempt"] = (
+                                rollout_attempt
                             )
-                            self.async_rollout_manager.sleep()
+                            if not self.async_rollout_mode:
+                                attempt_gen_batch_output = (
+                                    self.actor_rollout_wg.generate_sequences(gen_batch)
+                                )
+                            else:
+                                self.async_rollout_manager.wake_up()
+                                try:
+                                    attempt_gen_batch_output = (
+                                        self.async_rollout_manager.generate_sequences(
+                                            gen_batch
+                                        )
+                                    )
+                                finally:
+                                    self.async_rollout_manager.sleep()
+
+                            rollout_candidates_generated += len(
+                                attempt_gen_batch_output.batch
+                            )
+                            if accumulated_gen_batch_output is None:
+                                accumulated_gen_batch_output = attempt_gen_batch_output
+                            else:
+                                accumulated_gen_batch_output = DataProto.concat(
+                                    [
+                                        accumulated_gen_batch_output,
+                                        attempt_gen_batch_output,
+                                    ]
+                                )
+                            gen_batch_output = accumulated_gen_batch_output
+                            actual_n = sum(rollout_attempt_sample_counts)
+
+                            if not retry_until_clean_correct:
+                                break
+
+                            rollout_ready, retry_stats = (
+                                inspect_clean_correct_rollout_batch(
+                                    gen_batch_output,
+                                    expected_rollout_uids,
+                                    actual_n,
+                                    allow_stage_progress_mixed_groups=(
+                                        allow_stage_progress_mixed_groups
+                                    ),
+                                )
+                            )
+                            if independent_prompt_admission:
+                                accepted, rejected, kept_samples = partition_rollout_prompt_groups(
+                                    gen_batch_output, expected_rollout_uids, actual_n,
+                                    allow_stage_progress=allow_stage_progress_mixed_groups,
+                                )
+                                for prompt_index in rejected:
+                                    hard_prompt_scheduler.defer(
+                                        batch_dict=slice_prompt_batch_dict(batch_dict, [prompt_index]),
+                                        global_step=self.global_steps,
+                                        previous_deferral_count=hard_prompt_deferral_count,
+                                    )
+                                print(
+                                    f"[Parallel collection] step={self.global_steps} "
+                                    f"prompts={len(expected_rollout_uids)} admitted={len(accepted)} "
+                                    f"archived={len(rejected)} candidates={len(gen_batch_output.batch)} "
+                                    f"buffered_groups={buffered_groups} hard_queue={hard_prompt_scheduler.hard_count}"
+                                )
+                                metrics["batch/parallel_admitted_prompts"] = len(accepted)
+                                metrics["batch/parallel_archived_prompts"] = len(rejected)
+                                if not accepted:
+                                    rollout_deferred_to_hard_queue = True
+                                    gen_batch_output = None
+                                    accumulated_gen_batch_output = None
+                                    break
+                                if rejected:
+                                    batch = batch.select_idxs(np.asarray(accepted, dtype=np.int64))
+                                    gen_batch = gen_batch.select_idxs(np.asarray(accepted, dtype=np.int64))
+                                    batch_dict = slice_prompt_batch_dict(batch_dict, accepted)
+                                    gen_batch_output = gen_batch_output.select_idxs(
+                                        np.asarray(kept_samples, dtype=np.int64)
+                                    )
+                                    accumulated_gen_batch_output = gen_batch_output
+                                    expected_rollout_uids = [expected_rollout_uids[i] for i in accepted]
+                                rollout_ready = True
+                            if rollout_ready:
+                                metrics.update(
+                                    {
+                                        "batch/rollout_retry_attempts": rollout_attempt
+                                        - 1,
+                                        "batch/rollout_retry_candidates_generated": rollout_candidates_generated,
+                                        "batch/rollout_clean_correct_samples": retry_stats[
+                                            "clean_correct_samples"
+                                        ],
+                                        "batch/rollout_stage_progress_mixed_prompts": retry_stats[
+                                            "stage_progress_mixed_prompts"
+                                        ],
+                                        "batch/rollout_admissible_prompts": retry_stats[
+                                            "admissible_prompts"
+                                        ],
+                                        "batch/rollout_candidates_per_prompt": actual_n,
+                                        "batch/rollout_schedule_batches_used": rollout_attempt,
+                                    }
+                                )
+                                break
+
+                            defer_all_unsolved_early = (
+                                should_defer_all_unsolved_before_final_retry(
+                                    retry_stats=retry_stats,
+                                    expected_prompt_count=len(expected_rollout_uids),
+                                    rollout_attempt=rollout_attempt,
+                                    max_retry_batches=max_rollout_retry_batches,
+                                    enabled=(
+                                        defer_all_unsolved_before_final_retry
+                                        and retry_stats["admissible_prompts"] == 0
+                                    ),
+                                )
+                            )
+                            retry_action = (
+                                "Stopping before the final candidate batch"
+                                if defer_all_unsolved_early
+                                else "Keeping the same prompt"
+                            )
+                            print(
+                                f"[Rollout retry] {retry_action} at "
+                                f"training step {self.global_steps}: "
+                                f"attempt={rollout_attempt}, "
+                                f"output_samples={retry_stats['output_samples']}/"
+                                f"{retry_stats['expected_samples']}, "
+                                f"unsolved_prompts={retry_stats['unsolved_prompts']}, "
+                                f"all_clean_prompts={retry_stats['all_clean_prompts']}, "
+                                "stage_progress_mixed_prompts="
+                                f"{retry_stats['stage_progress_mixed_prompts']}, "
+                                f"admissible_prompts={retry_stats['admissible_prompts']}, "
+                                f"incomplete_prompts={retry_stats['incomplete_prompts']}, "
+                                f"schedule={rollout_retry_schedule}"
+                            )
+                            if (
+                                defer_all_unsolved_early
+                                or rollout_attempt >= max_rollout_retry_batches
+                            ):
+                                rollout_deferred_all_unsolved_early = (
+                                    defer_all_unsolved_early
+                                )
+                                deferred = hard_prompt_scheduler.defer(
+                                    batch_dict=batch_dict,
+                                    global_step=self.global_steps,
+                                    previous_deferral_count=hard_prompt_deferral_count,
+                                )
+                                if hard_prompt_scheduler.retry_hard_prompts:
+                                    queue_action = (
+                                        "deferred"
+                                        f", retry_after_step={deferred.retry_after_step}"
+                                    )
+                                else:
+                                    queue_action = "archived without retry"
+                                print(
+                                    "[Hard prompt queue] Prompt batch "
+                                    f"{queue_action} after {rollout_attempt} attempts "
+                                    f"at training step {self.global_steps}; "
+                                    f"deferral_count={deferred.deferral_count}, "
+                                    f"hard_queue_size={hard_prompt_scheduler.hard_count}, "
+                                    f"pending_fresh_batches="
+                                    f"{hard_prompt_scheduler.pending_fresh_count}"
+                                )
+                                rollout_deferred_to_hard_queue = True
+                                del gen_batch_output
+                                gen_batch_output = None
+                                accumulated_gen_batch_output = None
+                                break
+
+                    if rollout_deferred_to_hard_queue:
+                        logger.log(
+                            data={
+                                "batch/rollout_deferred_to_hard_queue": 1.0,
+                                "batch/rollout_retry_attempts": rollout_attempt,
+                                "batch/rollout_retry_candidates_generated": rollout_candidates_generated,
+                                "batch/rollout_deferred_all_unsolved_before_final_retry": float(
+                                    rollout_deferred_all_unsolved_early
+                                ),
+                                "batch/hard_prompt_queue_size": hard_prompt_scheduler.hard_count,
+                                "batch/pending_fresh_queue_size": hard_prompt_scheduler.pending_fresh_count,
+                                "batch/hard_prompt_archive_only": float(
+                                    not hard_prompt_scheduler.retry_hard_prompts
+                                ),
+                                "batch/is_hard_prompt_retry": float(
+                                    is_hard_prompt_retry
+                                ),
+                            },
+                            step=self.global_steps,
+                        )
+                        continue
 
                     # check on if generation is empty due to filtering in async mode
                     if gen_batch_output is None or len(gen_batch_output.batch) == 0:
@@ -2883,8 +4081,10 @@ class RayKernelTrainer(RayPPOTrainer):
                         with _timer("gen_max", timing_raw):
                             gen_baseline_batch = deepcopy(gen_batch)
                             gen_baseline_batch.meta_info["do_sample"] = False
-                            gen_baseline_output = self.actor_rollout_wg.generate_sequences(
-                                gen_baseline_batch
+                            gen_baseline_output = (
+                                self.actor_rollout_wg.generate_sequences(
+                                    gen_baseline_batch
+                                )
                             )
 
                             batch = batch.union(gen_baseline_output)
@@ -2897,40 +4097,57 @@ class RayKernelTrainer(RayPPOTrainer):
 
                             del gen_baseline_batch, gen_baseline_output
 
-                    # repeat to align with repeated responses in rollout
-                    if not use_multi_turn:
-                        batch = batch.repeat(
-                            repeat_times=self.config.actor_rollout_ref.rollout.n,
-                            interleave=True,
-                        )
+                    # Keep prompt rows aligned with attempt-major concatenated rollouts.
+                    if staged_prompt_collection:
+                        # Admitted groups independently stop at16 or32; align by parent UID.
+                        input_by_uid = {uid: i for i, uid in enumerate(batch.non_tensor_batch["uid"])}
+                        output_uids = gen_batch_output.non_tensor_batch["uid"]
+                        batch = batch.select_idxs(np.asarray([input_by_uid[uid] for uid in output_uids]))
+                        counts_per_uid = [sum(uid == u for u in output_uids) for uid in input_by_uid]
+                        metrics["batch/samples_per_prompt_generated"] = float(np.mean(counts_per_uid))
+                        metrics["batch/samples_per_prompt_generated_min"] = min(counts_per_uid)
+                        metrics["batch/samples_per_prompt_generated_max"] = max(counts_per_uid)
                     else:
-                        # For multi-turn, we will expand to rollout_n * current_max_turns
-                        batch = batch.repeat(
-                            repeat_times=self.config.actor_rollout_ref.rollout.n
-                            * max_turns,
-                            interleave=True,
+                        batch = repeat_batch_for_rollout_attempts(
+                            batch=batch,
+                            samples_per_attempt=rollout_attempt_sample_counts,
+                            max_turns=max_turns,
                         )
+                        metrics["batch/samples_per_prompt_generated"] = actual_n
 
                     metrics["batch/rollout_timeout_samples"] = len(batch.batch) - len(
                         gen_batch_output.batch
                     )
                     # if batch is larger than gen_batch_output, which means that some prompts have been filtered out because of async timeout
                     if len(batch.batch) > len(gen_batch_output.batch):
-                        # use uid to filter
-                        gen_uids = set(gen_batch_output.non_tensor_batch["uid"])
-                        batch_mask = np.array(
-                            [uid in gen_uids for uid in batch.non_tensor_batch["uid"]]
-                        )
-                        batch = batch[batch_mask]
-                        # guarantee that all uids are equalivant to gen_batch_output's uid
-                        assert False not in (
-                            batch.non_tensor_batch["uid"]
-                            == gen_batch_output.non_tensor_batch["uid"]
+                        # A prompt's repeated samples share one UID. Match UID
+                        # occurrences so timed-out samples are removed exactly.
+                        batch_indices_by_uid = defaultdict(list)
+                        for index, uid in enumerate(batch.non_tensor_batch["uid"]):
+                            batch_indices_by_uid[uid].append(index)
+
+                        consumed_by_uid = defaultdict(int)
+                        matched_indices = []
+                        for uid in gen_batch_output.non_tensor_batch["uid"]:
+                            occurrence = consumed_by_uid[uid]
+                            candidates = batch_indices_by_uid.get(uid, [])
+                            if occurrence >= len(candidates):
+                                raise ValueError(
+                                    "generated rollout UID has no matching input "
+                                    f"occurrence: uid={uid!r}, occurrence={occurrence}"
+                                )
+                            matched_indices.append(candidates[occurrence])
+                            consumed_by_uid[uid] += 1
+
+                        batch = batch[np.asarray(matched_indices, dtype=np.int64)]
+                        assert np.array_equal(
+                            batch.non_tensor_batch["uid"],
+                            gen_batch_output.non_tensor_batch["uid"],
                         )
                         # assign gen_batch_output to batch's uid
-                        batch.non_tensor_batch[
-                            "uid"
-                        ] = gen_batch_output.non_tensor_batch["uid"]
+                        batch.non_tensor_batch["uid"] = (
+                            gen_batch_output.non_tensor_batch["uid"]
+                        )
 
                     # Union the generated responses with the batch
                     batch = batch.union(gen_batch_output)
@@ -2986,9 +4203,9 @@ class RayKernelTrainer(RayPPOTrainer):
                             )
 
                         # Store temperature for update
-                        batch.meta_info[
-                            "temperature"
-                        ] = self.config.actor_rollout_ref.rollout.temperature
+                        batch.meta_info["temperature"] = (
+                            self.config.actor_rollout_ref.rollout.temperature
+                        )
 
                         # Use rollout log probs as old log probs (zero-cost substitution)
                         batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"]
@@ -3088,9 +4305,9 @@ class RayKernelTrainer(RayPPOTrainer):
                                     token_level_scores = token_level_scores.reshape(
                                         -1, token_level_scores.shape[-1]
                                     )
-                                    batch.batch[
-                                        "token_level_scores"
-                                    ] = token_level_scores
+                                    batch.batch["token_level_scores"] = (
+                                        token_level_scores
+                                    )
                                 reward_extra_info_list = batch.non_tensor_batch[
                                     "reward_extra_info"
                                 ].tolist()
@@ -3118,9 +4335,7 @@ class RayKernelTrainer(RayPPOTrainer):
                                                     d[k], (int, float, bool, np.number)
                                                 ):
                                                     values.append(d[k])
-                                        if (
-                                            values
-                                        ):  # Only add key if there are valid numeric values
+                                        if values:  # Only add key if there are valid numeric values
                                             extra_rewards_info[k] = values
 
                         # (TODO) Qian: we should be careful about here, to avoid "void turn" still getting non-zero rewards, we mask them here to zero
@@ -3147,10 +4362,22 @@ class RayKernelTrainer(RayPPOTrainer):
                             or self.config.get("rejection_sampling", {}).get(
                                 "enable_two_gate_filter", False
                             )
+                            or self.config.get("rejection_sampling", {}).get(
+                                "require_clean_correct_mixed_groups", False
+                            )
+                            or self.config.get("rejection_sampling", {}).get(
+                                "allow_stage_progress_mixed_groups", False
+                            )
                             or self.config.data.get("prompt_oversampling_factor", 1.0)
                             > 1.0
                             or self.config.data.get("sample_oversampling_factor", 1.0)
                             > 1.0
+                            or (
+                                self.config.data.get("sample_oversampling_n", None)
+                                is not None
+                                and int(self.config.data.get("sample_oversampling_n"))
+                                > self.config.actor_rollout_ref.rollout.n
+                            )
                         ):
                             # Prepare batch data for the oversampling filter
                             filter_batch_data = {
@@ -3172,9 +4399,85 @@ class RayKernelTrainer(RayPPOTrainer):
                                     "top_log_probs"
                                 ]
                             if "prompt_index" in batch.non_tensor_batch:
-                                filter_batch_data[
-                                    "prompt_index"
-                                ] = batch.non_tensor_batch["prompt_index"]
+                                filter_batch_data["prompt_index"] = (
+                                    batch.non_tensor_batch["prompt_index"]
+                                )
+
+                            group_admission_enabled = bool(
+                                self.batch_filter.config.require_clean_correct_mixed_groups
+                                or self.batch_filter.config.allow_stage_progress_mixed_groups
+                            )
+                            if group_admission_enabled:
+                                reward_extra_info = batch.non_tensor_batch.get(
+                                    "reward_extra_info"
+                                )
+                                if reward_extra_info is None:
+                                    raise ValueError(
+                                        "mixed-group gating requires reward_extra_info"
+                                    )
+                                reward_extra_info_list = (
+                                    reward_extra_info.tolist()
+                                    if hasattr(reward_extra_info, "tolist")
+                                    else list(reward_extra_info)
+                                )
+                                if len(reward_extra_info_list) != len(batch.batch):
+                                    raise ValueError(
+                                        "reward_extra_info length must match the rollout batch: "
+                                        f"{len(reward_extra_info_list)} vs {len(batch.batch)}"
+                                    )
+
+                                clean_correct = []
+                                stage_progress = []
+                                stage_reward_eligible = []
+                                for index, info in enumerate(reward_extra_info_list):
+                                    if (
+                                        not isinstance(info, dict)
+                                        or "success" not in info
+                                    ):
+                                        raise ValueError(
+                                            "mixed-group gating requires a 'success' "
+                                            f"flag for every rollout; missing at index {index}"
+                                        )
+                                    clean_correct.append(bool(info["success"]))
+                                    if self.batch_filter.config.allow_stage_progress_mixed_groups:
+                                        required_stage_fields = (
+                                            "stage_progress",
+                                            "stage_correctness_eligible",
+                                        )
+                                        missing_stage_fields = [
+                                            field
+                                            for field in required_stage_fields
+                                            if field not in info
+                                        ]
+                                        if missing_stage_fields:
+                                            stage_progress.append(0.0)
+                                            stage_reward_eligible.append(False)
+                                            continue
+                                        stage_progress.append(
+                                            float(info["stage_progress"])
+                                        )
+                                        stage_reward_eligible.append(
+                                            bool(info["stage_correctness_eligible"])
+                                        )
+
+                                filter_batch_data["clean_correct"] = torch.tensor(
+                                    clean_correct,
+                                    dtype=torch.bool,
+                                    device=filter_batch_data["rewards"].device,
+                                )
+                                if self.batch_filter.config.allow_stage_progress_mixed_groups:
+                                    filter_batch_data["stage_progress"] = torch.tensor(
+                                        stage_progress,
+                                        dtype=torch.float32,
+                                        device=filter_batch_data["rewards"].device,
+                                    )
+                                    filter_batch_data["stage_reward_eligible"] = (
+                                        torch.tensor(
+                                            stage_reward_eligible,
+                                            dtype=torch.bool,
+                                            device=filter_batch_data["rewards"].device,
+                                        )
+                                    )
 
                             # Get UIDs for group tracking; include turn_id when using multi-turn advantages
                             if (
@@ -3251,7 +4554,9 @@ class RayKernelTrainer(RayPPOTrainer):
 
                             assert (
                                 valid_query_size <= self.config.data.train_batch_size
-                            ), "The valid batch size after filtering should not exceed the expected batch size"
+                            ), (
+                                "The valid batch size after filtering should not exceed the expected batch size"
+                            )
 
                             # Apply selection to the main batch
                             selected_indices_tensor = torch.as_tensor(
@@ -3302,25 +4607,33 @@ class RayKernelTrainer(RayPPOTrainer):
 
                         actual_input_ids_size = batch.batch["input_ids"].shape[0]
 
-                        if actual_input_ids_size == 0:
-                            raise RuntimeError(
-                                "No valid samples were selected after filtering. "
-                                "Increase rollout number to ensure that there are valid examples for training."
-                            )
-                        elif actual_input_ids_size < expected_input_ids_size:
+                        if actual_input_ids_size < expected_input_ids_size:
                             current_sample_factor = float(
                                 self.config.data.get("prompt_oversampling_factor", 1.0)
                             )
-                            suggested_factor = (
-                                self._compute_suggested_sample_factor(
-                                    expected_input_ids_size, actual_input_ids_size
-                                )
-                                or current_sample_factor
+                            suggested_factor = self._compute_suggested_sample_factor(
+                                expected_input_ids_size, actual_input_ids_size
                             )
                             skip_metrics = {
-                                "over_sampling/suggested_min_oversample_factor": suggested_factor,
                                 "over_sampling/current_sample_oversample_factor": current_sample_factor,
                             }
+                            if suggested_factor is not None:
+                                skip_metrics[
+                                    "over_sampling/suggested_min_oversample_factor"
+                                ] = suggested_factor
+
+                            if actual_input_ids_size == 0:
+                                skip_metrics["train/empty_batch_after_filter"] = 1.0
+                                skip_metrics["train/no_valid_samples_after_filter"] = (
+                                    1.0
+                                )
+                                logger.log(data=skip_metrics, step=self.global_steps)
+                                print(
+                                    "Skipping batch because no valid samples were selected after filtering."
+                                )
+                                continue
+
+                            suggested_factor = suggested_factor or current_sample_factor
                             logger.log(data=skip_metrics, step=self.global_steps)
                             print(
                                 f"[Oversampling] Selected {actual_input_ids_size} of {expected_input_ids_size} required samples. "
@@ -3380,9 +4693,9 @@ class RayKernelTrainer(RayPPOTrainer):
 
                         apply_loss_mask_to_rewards(batch)
 
-                        batch.meta_info[
-                            "optimal_baseline_kwargs"
-                        ] = self.config.algorithm.get("optimal_baseline_kwargs", {})
+                        batch.meta_info["optimal_baseline_kwargs"] = (
+                            self.config.algorithm.get("optimal_baseline_kwargs", {})
+                        )
                         # (TODO) Qian: old_log_prob must be computed before advantage computation for optimal baseline setup
                         with _timer("compute_adv", timing_raw):
                             adv_kwargs = dict(
@@ -3394,6 +4707,12 @@ class RayKernelTrainer(RayPPOTrainer):
                                 use_multi_prompt_mvu=self.config.algorithm.get(
                                     "use_multi_prompt_mvu", False
                                 ),
+                                clamp_non_success_positive_advantages=self.config.algorithm.get(
+                                    "clamp_non_success_positive_advantages", False
+                                ),
+                            )
+                            multi_turn_adv_kwargs = dict(
+                                **adv_kwargs,
                                 reward_shaping=self.config.algorithm.get(
                                     "reward_shaping", False
                                 ),
@@ -3432,8 +4751,18 @@ class RayKernelTrainer(RayPPOTrainer):
                             else:
                                 print("[ADV] Using multi turn to compute advantages")
                                 batch = compute_multi_turn_advantage(
-                                    batch, max_turns, **adv_kwargs,
+                                    batch,
+                                    max_turns,
+                                    **multi_turn_adv_kwargs,
                                 )
+
+                        clamped_advantages = batch.meta_info.get(
+                            "non_success_positive_advantages_clamped"
+                        )
+                        if clamped_advantages is not None:
+                            metrics[
+                                "critic/non_success_positive_advantages_clamped"
+                            ] = float(clamped_advantages)
 
                         batch = compute_rloo_advantages_for_metric_computation(
                             batch, max_turns
@@ -3466,6 +4795,21 @@ class RayKernelTrainer(RayPPOTrainer):
                                 f"Filtered batch: {originl_len} -> {len(batch)} examples"
                             )
 
+                        if len(batch) == 0:
+                            logger.log(
+                                data={
+                                    "train/empty_batch_after_filter": 1.0,
+                                    "train/filtered_examples": int(
+                                        masked_examples.sum().item()
+                                    ),
+                                },
+                                step=self.global_steps,
+                            )
+                            print(
+                                "Skipping batch because all examples were filtered after response masking."
+                            )
+                            continue
+
                         # Pad by duplicating first N samples to make batch % max_world_size == 0
                         # Duplicated samples contribute same gradients (equivalent to increased sample weight)
                         batch, pad_size = pad_dataproto_to_divisor(
@@ -3495,9 +4839,9 @@ class RayKernelTrainer(RayPPOTrainer):
                                 "rollout_token_veto_threshold", None
                             ),
                         }
-                        batch.meta_info[
-                            "rollout_correction_kwargs"
-                        ] = rollout_correction_kwargs
+                        batch.meta_info["rollout_correction_kwargs"] = (
+                            rollout_correction_kwargs
+                        )
                         batch.meta_info["max_turns"] = max_turns
                         batch.meta_info["use_pure_rollout_correction"] = True
                         batch.meta_info["bypass_old_logprob_for_rollout"] = True
@@ -3522,6 +4866,21 @@ class RayKernelTrainer(RayPPOTrainer):
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # Rollout IS weights already computed before advantage computation (line 1584)
+
+                        format_aux_config = self.config.reward_model.get("format_auxiliary", {})
+                        if format_aux_config.get("enable", False):
+                            from kernel.format_auxiliary import prepare_format_teachers
+
+                            if self.resource_pool_manager.get_n_gpus() != 1:
+                                raise ValueError("Format auxiliary is validated for one GPU only")
+                            metrics.update(prepare_format_teachers(
+                                batch, self.tokenizer,
+                                trace_path=format_aux_config["trace_path"],
+                                policy_step=self.global_steps,
+                            ))
+                            batch.meta_info["format_aux_coefficient"] = float(
+                                format_aux_config["coefficient"]
+                            )
 
                         # update actor
                         with _timer("update_actor", timing_raw):
@@ -3551,7 +4910,9 @@ class RayKernelTrainer(RayPPOTrainer):
                         or self.global_steps % self.config.trainer.save_freq == 0
                     ):
                         with _timer("save_checkpoint", timing_raw):
-                            self._save_checkpoint()
+                            from kernel.bn_checkpoint import save_and_mark, wait_release
+                            save_and_mark(self)
+                            wait_release(wr2_root, self.global_steps)
 
                 n_gpus = self.resource_pool_manager.get_n_gpus()
 
@@ -3561,7 +4922,7 @@ class RayKernelTrainer(RayPPOTrainer):
                     # The gradient norm from dp_actor is already the L2 norm
                     # We need to square it for the variance proxy computations
                     grad_norm = metrics["actor/grad_norm"]
-                    batch_gradient_norm_squared = grad_norm ** 2
+                    batch_gradient_norm_squared = grad_norm**2
 
                 all_metrics = compute_all_training_metrics(
                     batch=batch,
@@ -3576,8 +4937,8 @@ class RayKernelTrainer(RayPPOTrainer):
 
                 # Compute kernel-specific multi-turn training metrics
                 if use_multi_turn:
-                    kernel_training_multi_turn_metrics = compute_kernel_multi_turn_metrics(
-                        batch, prefix="kernel"
+                    kernel_training_multi_turn_metrics = (
+                        compute_kernel_multi_turn_metrics(batch, prefix="kernel")
                     )
                     for key, val in kernel_training_multi_turn_metrics.items():
                         metrics[f"train/{key}"] = val
@@ -3689,6 +5050,10 @@ class RayKernelTrainer(RayPPOTrainer):
                             )
                             return
 
+                if (wr2_root.parent / "stop_after_save.json").exists():
+                    print(f"WR2 stop at verified step {self.global_steps}", flush=True)
+                    progress_bar.close()
+                    return
                 if is_last_step:
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
@@ -3727,9 +5092,7 @@ class RayKernelTrainer(RayPPOTrainer):
         # Find first turn (with messages) for each sample and aggregate scores
         # Use uid as sample_id for uniqueness across batches
         # sample_indices are batch-local (reset to 0 in each batch), so they repeat when batches are concatenated
-        sample_data = (
-            {}
-        )  # sample_id -> {'first_idx': row_idx, 'num_turns': int, 'total_score': float}
+        sample_data = {}  # sample_id -> {'first_idx': row_idx, 'num_turns': int, 'total_score': float}
         for i in range(len(gen_batch_output.batch)):
             # Get sample identifier - prioritize uid over sample_indices
             if uids is not None:

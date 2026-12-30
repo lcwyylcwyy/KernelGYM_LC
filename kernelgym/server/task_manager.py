@@ -409,6 +409,16 @@ class TaskManager:
         await self.redis.hset(task_key, mapping={"status": TaskStatus.PROCESSING.value, "started_at": started_at})
         return task_json
 
+    async def _finished_ttl(self, task_id, prefix):
+        if prefix == self.key_prefix and prefix.startswith("rlsplit_correct_g1wd_"):
+            try:
+                async with self.redis.pipeline(transaction=False) as pipe:
+                    pipe.expire(f"{prefix}:task:{task_id}", 86400)
+                    pipe.expire(f"{prefix}:result:{task_id}", 86400)
+                    await pipe.execute()
+            except redis.RedisError:
+                logger.warning("terminal hash expiry failed: %s", task_id, exc_info=True)
+
     async def complete_task(self, task_id: str, result: Dict[str, Any]):
         completed_at = datetime.now().isoformat()
         payload = json.dumps(result)
@@ -420,6 +430,7 @@ class TaskManager:
             f"{self.task_prefix}{task_id}",
             mapping={"status": TaskStatus.COMPLETED.value, "completed_at": completed_at},
         )
+        await self._finished_ttl(task_id, self.key_prefix)
         if task_id in self.active_tasks:
             self.active_tasks[task_id].status = TaskStatus.COMPLETED
             self.active_tasks[task_id].completed_at = datetime.fromisoformat(completed_at)
@@ -442,6 +453,7 @@ class TaskManager:
             f"{task_prefix}{task_id}",
             mapping={"status": TaskStatus.FAILED.value, "failed_at": failed_at},
         )
+        await self._finished_ttl(task_id, prefix or self.key_prefix)
         if task_id in self.active_tasks:
             self.active_tasks[task_id].status = TaskStatus.FAILED
             self.active_tasks[task_id].error_message = error_message

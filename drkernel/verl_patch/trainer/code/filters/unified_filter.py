@@ -23,7 +23,6 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
-from verl.trainer.ppo.metric_utils import _compute_response_info
 
 # Internal filter modules - not exposed to external users
 from .two_gate_filter import FilterConfig as TwoGateConfig
@@ -57,16 +56,28 @@ class PPOFilterConfig:
 
     # ========== Group Management ==========
     target_group_size: int = 8  # Target samples per group (rollout.n)
-    min_group_size: Optional[int] = None  # Auto-set to target_group_size // 2 + 1 (must be > target_group_size // 2)
-    target_num_groups: Optional[int] = None  # Target number of groups to select (train_batch_size)
+    min_group_size: Optional[int] = (
+        None  # Auto-set to target_group_size // 2 + 1 (must be > target_group_size // 2)
+    )
+    target_num_groups: Optional[int] = (
+        None  # Target number of groups to select (train_batch_size)
+    )
 
     # ========== Filtering Thresholds ==========
     # Individual sample filtering
     reward_threshold: Optional[float] = None  # Min reward to keep individual sample
 
     # Group-level filtering (entire group is filtered if criteria met)
-    max_response_length: Optional[int] = None  # Max length - filters groups with ALL samples over this
+    max_response_length: Optional[int] = (
+        None  # Max length - filters groups with ALL samples over this
+    )
     reject_low_variance_groups: bool = True  # Reject groups with reward variance < 1e-3
+    require_clean_correct_mixed_groups: bool = (
+        False  # Require both clean-correct and non-correct samples
+    )
+    allow_stage_progress_mixed_groups: bool = (
+        False  # Also admit no-clean groups with validated stage-score variance
+    )
     remove_clip: bool = False  # If True: also filter groups with < min_rollout_n samples under max_response_length
     min_rollout_n: Optional[int] = (
         None  # Min samples under max_response_length needed per group (when remove_clip=True)
@@ -107,7 +118,17 @@ class PPOFilterConfig:
         # Validate strategy
         valid_strategies = {"uniform", "efficiency", "efficiency_stochastic"}
         if self.sample_selection_strategy not in valid_strategies:
-            raise ValueError(f"Invalid strategy: {self.sample_selection_strategy}. Must be one of {valid_strategies}")
+            raise ValueError(
+                f"Invalid strategy: {self.sample_selection_strategy}. Must be one of {valid_strategies}"
+            )
+
+        if (
+            self.require_clean_correct_mixed_groups
+            or self.allow_stage_progress_mixed_groups
+        ) and self.target_group_size < 2:
+            raise ValueError(
+                "target_group_size must be at least 2 when mixed-group gating is enabled"
+            )
 
 
 class PPOBatchFilter:
@@ -142,7 +163,9 @@ class PPOBatchFilter:
         selected_indices, metrics = filter.filter_batch(batch_data, uids, return_indices=True)
     """
 
-    def __init__(self, config: PPOFilterConfig, data_config: Optional[Dict] = None) -> None:
+    def __init__(
+        self, config: PPOFilterConfig, data_config: Optional[Dict] = None
+    ) -> None:
         """Initialize the unified filter with given configuration."""
         self.config = config
         self.metrics: Dict[str, float] = {}
@@ -151,7 +174,7 @@ class PPOBatchFilter:
         self._generator = torch.Generator()
         seed = 1  # default seed
         if data_config is not None:
-            seed = data_config.get('seed', 1)
+            seed = data_config.get("seed", 1)
         self._generator.manual_seed(seed)
         self._device: Optional[torch.device] = None
 
@@ -171,7 +194,11 @@ class PPOBatchFilter:
         logger.info(f"PPOBatchFilter initialized with config: {config}, seed: {seed}")
 
     def filter_batch(
-        self, batch_data: Dict[str, torch.Tensor], uids: List[str], global_step: int = 0, return_indices: bool = False
+        self,
+        batch_data: Dict[str, torch.Tensor],
+        uids: List[str],
+        global_step: int = 0,
+        return_indices: bool = False,
     ) -> Tuple[Union[torch.Tensor, Dict[str, torch.Tensor]], Dict[str, float]]:
         """
         Apply all configured filtering to the batch.
@@ -189,6 +216,12 @@ class PPOBatchFilter:
                 - old_log_probs: FSDP log probs (optional) [batch_size, seq_len]
                 - rollout_log_probs: vLLM log probs (optional) [batch_size, seq_len]
                 - top_log_probs: Max log probs (optional) [batch_size, seq_len]
+                - clean_correct: Clean correctness flag [batch_size], required when
+                  either mixed-group gate is enabled
+                - stage_progress: Validated StageSpec progress [batch_size], required
+                  when allow_stage_progress_mixed_groups=True
+                - stage_reward_eligible: StageSpec eligibility flag [batch_size],
+                  required when allow_stage_progress_mixed_groups=True
             uids: List of unique identifiers for each sample
             global_step: Current training step
             return_indices: If True, return selected indices; else return filtered data
@@ -206,18 +239,47 @@ class PPOBatchFilter:
         # Validate inputs
         if not batch_data:
             raise ValueError("batch_data cannot be empty")
-        if 'rewards' not in batch_data:
+        if "rewards" not in batch_data:
             raise ValueError("batch_data must contain 'rewards' key")
-        if len(uids) != batch_data['rewards'].shape[0]:
-            raise ValueError(f"UIDs length ({len(uids)}) must match batch size ({batch_data['rewards'].shape[0]})")
+        if len(uids) != batch_data["rewards"].shape[0]:
+            raise ValueError(
+                f"UIDs length ({len(uids)}) must match batch size ({batch_data['rewards'].shape[0]})"
+            )
+        group_admission_enabled = bool(
+            self.config.require_clean_correct_mixed_groups
+            or self.config.allow_stage_progress_mixed_groups
+        )
+        if group_admission_enabled:
+            if "clean_correct" not in batch_data:
+                raise ValueError(
+                    "batch_data must contain 'clean_correct' when mixed-group gating is enabled"
+                )
+            if batch_data["clean_correct"].shape[0] != batch_data["rewards"].shape[0]:
+                raise ValueError(
+                    "clean_correct length must match rewards length: "
+                    f"{batch_data['clean_correct'].shape[0]} vs {batch_data['rewards'].shape[0]}"
+                )
+        if self.config.allow_stage_progress_mixed_groups:
+            for field in ("stage_progress", "stage_reward_eligible"):
+                if field not in batch_data:
+                    raise ValueError(
+                        f"batch_data must contain '{field}' when stage-progress "
+                        "mixed-group gating is enabled"
+                    )
+                if batch_data[field].shape[0] != batch_data["rewards"].shape[0]:
+                    raise ValueError(
+                        f"{field} length must match rewards length: "
+                        f"{batch_data[field].shape[0]} vs "
+                        f"{batch_data['rewards'].shape[0]}"
+                    )
 
         metrics: Dict[str, float] = {}
 
         # Get batch dimensions
-        total_samples = batch_data['rewards'].shape[0]
+        total_samples = batch_data["rewards"].shape[0]
 
         # Get response length info
-        response_lengths = batch_data['response_mask'].sum(-1).float()
+        response_lengths = batch_data["response_mask"].sum(-1).float()
 
         # Use dict.fromkeys() to preserve insertion order (first occurrence order)
         # This ensures deterministic and reproducible group processing order
@@ -225,19 +287,23 @@ class PPOBatchFilter:
         n_groups = len(unique_uids)
 
         if total_samples == 0:
-            self._log_empty_batch_warning()
+            logger.warning("Received an empty batch; no samples will be selected.")
             empty_indices = torch.tensor([], dtype=torch.long)
             empty_metrics = {
-                'batch/total_samples_generated': 0,
-                'batch/total_samples_selected': 0,
-                'batch/selection_rate': 0,
-                'batch/complete_groups_selected': 0,
-                'batch/poor_groups_rejected': 0,
-                'batch/single_sample_groups_rejected': 0,
-                'batch/avg_group_size': 0,
+                "batch/total_samples_generated": 0,
+                "batch/total_samples_selected": 0,
+                "batch/selection_rate": 0,
+                "batch/complete_groups_selected": 0,
+                "batch/poor_groups_rejected": 0,
+                "batch/single_sample_groups_rejected": 0,
+                "batch/avg_group_size": 0,
             }
             self.metrics = empty_metrics
-            return (empty_indices, empty_metrics) if return_indices else (batch_data, empty_metrics)
+            return (
+                (empty_indices, empty_metrics)
+                if return_indices
+                else (batch_data, empty_metrics)
+            )
 
         # Build uid to indices mapping
         uid_to_indices: Dict[str, List[int]] = {}
@@ -245,9 +311,17 @@ class PPOBatchFilter:
             uid_to_indices.setdefault(uid, []).append(idx)
 
         # Initialize validity mask
-        device = batch_data['rewards'].device
+        device = batch_data["rewards"].device
         self._device = device
         valid_mask = torch.ones(total_samples, dtype=torch.bool, device=device)
+        if group_admission_enabled:
+            # response_mask already includes loss and mismatch masks from the
+            # trainer. Masked candidates cannot provide a training contrast.
+            trainable_mask = response_lengths.to(device=device) > 0
+            valid_mask &= trainable_mask
+            metrics["batch/loss_masked_samples_rejected"] = int(
+                (~trainable_mask).sum().item()
+            )
 
         # Check if we have oversampling by looking at group sizes
         # Oversampling means any group has more samples than target_group_size
@@ -260,7 +334,9 @@ class PPOBatchFilter:
         # Apply two-gate filter FIRST when we have oversampling and the filter is configured
         if self._two_gate_filter is not None and has_oversampling:
             # Apply two-gate filter to identify high-quality samples
-            two_gate_indices, two_gate_metrics = self._two_gate_filter.filter_batch(batch_data, return_indices=True)
+            two_gate_indices, two_gate_metrics = self._two_gate_filter.filter_batch(
+                batch_data, return_indices=True
+            )
 
             # Create mask from indices
             two_gate_mask = torch.zeros(total_samples, dtype=torch.bool, device=device)
@@ -271,7 +347,7 @@ class PPOBatchFilter:
 
             # Add two-gate metrics
             for k, v in two_gate_metrics.items():
-                metrics[f'filter/{k}'] = v
+                metrics[f"filter/{k}"] = v
 
             logger.info(
                 f"Applied two-gate filtering (oversampling detected, {len(two_gate_indices)}/{total_samples} samples passed)"
@@ -293,7 +369,9 @@ class PPOBatchFilter:
                 logger.info(
                     f"Filtered {len(two_gate_filtered_groups)} groups with insufficient samples after two-gate filtering"
                 )
-                metrics['rejection/two_gate_insufficient_groups'] = len(two_gate_filtered_groups)
+                metrics["rejection/two_gate_insufficient_groups"] = len(
+                    two_gate_filtered_groups
+                )
 
         # ========== Stage 1: Group-Level Filtering ==========
         # Filter entire groups based on variance and length criteria
@@ -309,9 +387,13 @@ class PPOBatchFilter:
             group_indices = uid_to_indices[uid]
 
             # Check reward variance on ORIGINAL group (before filtering)
-            if self.config.reject_low_variance_groups and 'rewards' in batch_data and len(group_indices) > 1:
+            if (
+                self.config.reject_low_variance_groups
+                and "rewards" in batch_data
+                and len(group_indices) > 1
+            ):
                 # Get rewards for ALL samples in this group (not filtered)
-                group_rewards = batch_data['rewards'][group_indices]
+                group_rewards = batch_data["rewards"][group_indices]
 
                 # Check variance across all samples in this group
                 reward_std = group_rewards.std().item()
@@ -332,13 +414,19 @@ class PPOBatchFilter:
 
                 # Compute standard deviation of response lengths
                 # Handle single-element groups where std() would give a warning
-                length_std = group_lengths.float().std().item() if len(group_lengths) > 1 else 0.0
+                length_std = (
+                    group_lengths.float().std().item()
+                    if len(group_lengths) > 1
+                    else 0.0
+                )
                 group_length_vars.append(length_std)
 
                 # Group-level length filtering (NOT individual sample filtering)
                 if self.config.max_response_length is not None:
                     # Count how many responses are >= max_response_length
-                    num_larger_than_max = (group_lengths >= self.config.max_response_length).sum().item()
+                    num_larger_than_max = (
+                        (group_lengths >= self.config.max_response_length).sum().item()
+                    )
                     number_larger_than_max_all += num_larger_than_max
 
                     # Filter entire group if ALL responses are over-length
@@ -346,7 +434,10 @@ class PPOBatchFilter:
                         valid_mask[group_indices] = False
                         over_long_groups.add(uid)
 
-                    elif self.config.remove_clip and self.config.min_rollout_n is not None:
+                    elif (
+                        self.config.remove_clip
+                        and self.config.min_rollout_n is not None
+                    ):
                         # With remove_clip: filter entire group if too few samples are under max_response_length
                         num_under_max = len(group_lengths) - num_larger_than_max
                         if num_under_max < self.config.min_rollout_n:
@@ -354,32 +445,153 @@ class PPOBatchFilter:
                             over_long_groups.add(uid)
 
         # Log metrics
-        metrics['batch/low_variance_groups'] = len(low_variance_groups)
-        metrics['batch/overlong_groups'] = len(over_long_groups)
+        metrics["batch/low_variance_groups"] = len(low_variance_groups)
+        metrics["batch/overlong_groups"] = len(over_long_groups)
         # Use union to avoid double-counting groups that are both low variance and over-long
-        metrics['batch/filter_all_groups'] = len(low_variance_groups | over_long_groups)
+        metrics["batch/filter_all_groups"] = len(low_variance_groups | over_long_groups)
 
-        metrics['batch/solve_none_ratio'] = solve_none / len(unique_uids) if len(unique_uids) > 0 else 0
-        metrics['batch/solve_all_ratio'] = solve_all / len(unique_uids) if len(unique_uids) > 0 else 0
-        metrics['batch/response_clip_ratio'] = number_larger_than_max_all / total_samples if total_samples > 0 else 0
-        metrics['batch/length_vars'] = np.mean(group_length_vars) if group_length_vars else 0.0
+        metrics["batch/solve_none_ratio"] = (
+            solve_none / len(unique_uids) if len(unique_uids) > 0 else 0
+        )
+        metrics["batch/solve_all_ratio"] = (
+            solve_all / len(unique_uids) if len(unique_uids) > 0 else 0
+        )
+        metrics["batch/response_clip_ratio"] = (
+            number_larger_than_max_all / total_samples if total_samples > 0 else 0
+        )
+        metrics["batch/length_vars"] = (
+            np.mean(group_length_vars) if group_length_vars else 0.0
+        )
 
         if low_variance_groups:
-            logger.info(f"Found {len(low_variance_groups)} groups with low reward variance")
+            logger.info(
+                f"Found {len(low_variance_groups)} groups with low reward variance"
+            )
         if over_long_groups:
-            logger.info(f"Found {len(over_long_groups)} groups with all responses over max length")
+            logger.info(
+                f"Found {len(over_long_groups)} groups with all responses over max length"
+            )
 
         # ========== Stage 2: Individual Sample Filtering ==========
         # Apply reward threshold filtering to individual samples
 
         # Apply reward threshold filtering
         if self.config.reward_threshold is not None:
-            reward_mask = batch_data['rewards'] >= self.config.reward_threshold
+            reward_mask = batch_data["rewards"] >= self.config.reward_threshold
             valid_mask &= reward_mask
             reward_rejection_rate = 1 - reward_mask.float().mean().item()
-            metrics['rejection/reward_rejection_rate'] = reward_rejection_rate
+            metrics["rejection/reward_rejection_rate"] = reward_rejection_rate
             if reward_rejection_rate > HIGH_REJECTION_RATE_THRESHOLD:
                 self._log_high_reward_rejection_rate(reward_rejection_rate)
+
+        # Admit either a clean/non-clean contrast or, when explicitly enabled,
+        # a validated stage-progress contrast. The latter lets hard prompts
+        # learn from partial mathematical progress without accepting flat
+        # failure-only groups.
+        clean_gate_rejected_groups = set()
+        clean_mixed_group_uids = set()
+        stage_progress_group_uids = set()
+        no_clean_correct_groups = 0
+        all_clean_correct_groups = 0
+        mixed_clean_correct_groups = 0
+        stage_progress_mixed_groups = 0
+        flat_trainable_reward_groups = 0
+        if group_admission_enabled:
+            clean_correct = batch_data["clean_correct"].to(
+                device=device, dtype=torch.bool
+            )
+            stage_progress = None
+            stage_reward_eligible = None
+            if self.config.allow_stage_progress_mixed_groups:
+                stage_progress = batch_data["stage_progress"].to(
+                    device=device, dtype=torch.float32
+                )
+                stage_reward_eligible = batch_data["stage_reward_eligible"].to(
+                    device=device, dtype=torch.bool
+                )
+            for uid in unique_uids:
+                group_indices = uid_to_indices[uid]
+                candidate_indices = [idx for idx in group_indices if valid_mask[idx]]
+                if len(candidate_indices) >= 2:
+                    candidate_rewards = batch_data["rewards"][candidate_indices]
+                    if not bool(torch.isfinite(candidate_rewards).all().item()) or not bool(
+                        (candidate_rewards.max() - candidate_rewards.min() > 1e-8).item()
+                    ):
+                        valid_mask[group_indices] = False
+                        clean_gate_rejected_groups.add(uid)
+                        flat_trainable_reward_groups += 1
+                        flat_clean = clean_correct[candidate_indices]
+                        if not bool(flat_clean.any().item()):
+                            no_clean_correct_groups += 1
+                        elif bool(flat_clean.all().item()):
+                            all_clean_correct_groups += 1
+                        continue
+                candidate_clean = clean_correct[candidate_indices]
+                has_clean = (
+                    bool(candidate_clean.any().item()) if candidate_indices else False
+                )
+                has_non_correct = (
+                    bool((~candidate_clean).any().item())
+                    if candidate_indices
+                    else False
+                )
+
+                if has_clean and has_non_correct:
+                    mixed_clean_correct_groups += 1
+                    clean_mixed_group_uids.add(uid)
+                    continue
+
+                if (
+                    self.config.allow_stage_progress_mixed_groups
+                    and not has_clean
+                    and len(candidate_indices) >= 2
+                ):
+                    candidate_stage_eligible = stage_reward_eligible[candidate_indices]
+                    candidate_stage_progress = torch.where(
+                        candidate_stage_eligible,
+                        stage_progress[candidate_indices].clamp(0.0, 1.0),
+                        torch.zeros(
+                            len(candidate_indices),
+                            device=device,
+                            dtype=torch.float32,
+                        ),
+                    )
+                    has_valid_progress = bool(
+                        (candidate_stage_progress > 0.0).any().item()
+                    )
+                    has_progress_contrast = bool(
+                        (
+                            candidate_stage_progress.max()
+                            - candidate_stage_progress.min()
+                            > 1e-8
+                        ).item()
+                    )
+                    if has_valid_progress and has_progress_contrast:
+                        stage_progress_mixed_groups += 1
+                        stage_progress_group_uids.add(uid)
+                        continue
+
+                valid_mask[group_indices] = False
+                clean_gate_rejected_groups.add(uid)
+                if has_clean:
+                    all_clean_correct_groups += 1
+                else:
+                    no_clean_correct_groups += 1
+
+        metrics["batch/mixed_clean_correct_groups"] = mixed_clean_correct_groups
+        metrics["batch/flat_trainable_reward_groups"] = flat_trainable_reward_groups
+        metrics["batch/no_clean_correct_groups"] = no_clean_correct_groups
+        metrics["batch/all_clean_correct_groups"] = all_clean_correct_groups
+        metrics["batch/stage_progress_mixed_groups"] = stage_progress_mixed_groups
+        metrics["batch/clean_correct_gate_rejected_groups"] = len(
+            clean_gate_rejected_groups
+        )
+        metrics["batch/group_admission_rejected_groups"] = len(
+            clean_gate_rejected_groups
+        )
+        metrics["batch/filter_all_groups"] = len(
+            low_variance_groups | over_long_groups | clean_gate_rejected_groups
+        )
 
         # NOTE: NO individual sample-level length filtering is applied here.
         # Length considerations are handled in two ways:
@@ -412,7 +624,11 @@ class PPOBatchFilter:
             group_valid_count = group_valid_mask.sum().item()
 
             # Skip groups that were marked as low variance or over-length in Stage 1
-            if uid in low_variance_groups or uid in over_long_groups:
+            if (
+                uid in low_variance_groups
+                or uid in over_long_groups
+                or uid in clean_gate_rejected_groups
+            ):
                 rejected_poor_groups_count += 1
                 continue
 
@@ -425,19 +641,28 @@ class PPOBatchFilter:
                 continue
 
             # Get valid indices for this group
-            group_valid_indices = [group_indices[i] for i in range(len(group_indices)) if group_valid_mask[i]]
+            group_valid_indices = [
+                group_indices[i]
+                for i in range(len(group_indices))
+                if group_valid_mask[i]
+            ]
 
             # Calculate group statistics for selection
-            group_rewards = batch_data['rewards'][group_valid_indices]
+            group_rewards = batch_data["rewards"][group_valid_indices]
             avg_reward = group_rewards.mean().item()
 
             # Store valid group info
-            valid_groups.append((uid, group_valid_indices, avg_reward, len(group_valid_indices)))
+            valid_groups.append(
+                (uid, group_valid_indices, avg_reward, len(group_valid_indices))
+            )
             valid_group_uids.add(uid)
 
         # If we have more valid groups than target, prioritize complete groups
         groups_to_process = valid_groups
-        if self.config.target_num_groups is not None and len(valid_groups) > self.config.target_num_groups:
+        if (
+            self.config.target_num_groups is not None
+            and len(valid_groups) > self.config.target_num_groups
+        ):
             # Separate groups into complete (target_group_size) and incomplete
             complete_groups = []
             incomplete_groups = []
@@ -452,7 +677,9 @@ class PPOBatchFilter:
             # First, prioritize complete groups
             if len(complete_groups) >= self.config.target_num_groups:
                 # If we have enough complete groups, randomly select from them
-                indices = torch.randperm(len(complete_groups), generator=self._generator)
+                indices = torch.randperm(
+                    len(complete_groups), generator=self._generator
+                )
                 selected_indices = indices[: self.config.target_num_groups].tolist()
                 groups_to_process = [complete_groups[i] for i in selected_indices]
             else:
@@ -462,39 +689,115 @@ class PPOBatchFilter:
                 # Randomly select from incomplete groups to fill remaining slots
                 remaining_slots = self.config.target_num_groups - len(complete_groups)
                 if remaining_slots > 0 and len(incomplete_groups) > 0:
-                    indices = torch.randperm(len(incomplete_groups), generator=self._generator)
-                    selected_indices = indices[: min(remaining_slots, len(incomplete_groups))].tolist()
-                    groups_to_process.extend([incomplete_groups[i] for i in selected_indices])
+                    indices = torch.randperm(
+                        len(incomplete_groups), generator=self._generator
+                    )
+                    selected_indices = indices[
+                        : min(remaining_slots, len(incomplete_groups))
+                    ].tolist()
+                    groups_to_process.extend(
+                        [incomplete_groups[i] for i in selected_indices]
+                    )
 
             # Log group selection statistics
-            n_complete_selected = sum(1 for _, _, _, size in groups_to_process if size == self.config.target_group_size)
+            n_complete_selected = sum(
+                1
+                for _, _, _, size in groups_to_process
+                if size == self.config.target_group_size
+            )
             logger.info(
                 f"Selected {len(groups_to_process)} groups out of {len(valid_groups)} valid groups "
                 f"({n_complete_selected} complete, {len(groups_to_process) - n_complete_selected} incomplete)"
             )
-            metrics['batch/groups_before_selection'] = len(valid_groups)
-            metrics['batch/groups_after_selection'] = len(groups_to_process)
-            metrics['batch/complete_groups_before_selection'] = len(complete_groups)
-            metrics['batch/complete_groups_after_selection'] = n_complete_selected
+            metrics["batch/groups_before_selection"] = len(valid_groups)
+            metrics["batch/groups_after_selection"] = len(groups_to_process)
+            metrics["batch/complete_groups_before_selection"] = len(complete_groups)
+            metrics["batch/complete_groups_after_selection"] = n_complete_selected
 
         # Second pass: Process selected groups and get final indices
         selected_indices: List[int] = []
+        mixed_selection_repairs = 0
+        stage_selection_repairs = 0
 
         for uid, group_valid_indices, avg_reward, _ in groups_to_process:
             # Record current length to calculate how many samples we add
             count_before = len(selected_indices)
 
             # Apply sample selection ONLY with oversampling and if we have more samples than needed
-            if has_oversampling and len(group_valid_indices) > self.config.target_group_size:
+            if (
+                has_oversampling
+                and len(group_valid_indices) > self.config.target_group_size
+            ):
                 # Get data for selection
-                group_rewards = batch_data['rewards'][group_valid_indices]
+                group_rewards = batch_data["rewards"][group_valid_indices]
                 group_lengths = response_lengths[group_valid_indices]
 
                 # Apply selection strategy
-                selected_local = self._select_samples(group_rewards, group_lengths, self.config.target_group_size)
+                selected_local = self._select_samples(
+                    group_rewards, group_lengths, self.config.target_group_size
+                )
+
+                if uid in clean_mixed_group_uids:
+                    group_clean = batch_data["clean_correct"][group_valid_indices].to(
+                        dtype=torch.bool
+                    )
+                    selected_clean = group_clean[selected_local]
+                    if not bool(selected_clean.any().item()):
+                        replacement = torch.where(group_clean)[0][0]
+                        selected_local[-1] = replacement.to(selected_local.device)
+                        mixed_selection_repairs += 1
+                    elif not bool((~selected_clean).any().item()):
+                        replacement = torch.where(~group_clean)[0][0]
+                        selected_local[-1] = replacement.to(selected_local.device)
+                        mixed_selection_repairs += 1
+                elif uid in stage_progress_group_uids:
+                    group_stage_eligible = batch_data["stage_reward_eligible"][
+                        group_valid_indices
+                    ].to(dtype=torch.bool)
+                    group_stage_progress = torch.where(
+                        group_stage_eligible,
+                        batch_data["stage_progress"][group_valid_indices]
+                        .to(dtype=torch.float32)
+                        .clamp(0.0, 1.0),
+                        torch.zeros_like(group_stage_eligible, dtype=torch.float32),
+                    )
+                    selected_stage_progress = group_stage_progress[selected_local]
+                    if not bool((selected_stage_progress > 0.0).any().item()):
+                        selected_local[-1] = group_stage_progress.argmax().to(
+                            selected_local.device
+                        )
+                        stage_selection_repairs += 1
+                        selected_stage_progress = group_stage_progress[selected_local]
+                    if not bool(
+                        (
+                            selected_stage_progress.max()
+                            - selected_stage_progress.min()
+                            > 1e-8
+                        ).item()
+                    ):
+                        selected_local[-2] = group_stage_progress.argmin().to(
+                            selected_local.device
+                        )
+                        stage_selection_repairs += 1
+
+                if group_admission_enabled:
+                    selected_rewards = group_rewards[selected_local]
+                    if not bool(
+                        (selected_rewards.max() - selected_rewards.min() > 1e-8).item()
+                    ):
+                        # Replace just one entry with a different reward.
+                        # Its index cannot already occur in a flat selection.
+                        replacement = group_rewards.argmin()
+                        if bool(
+                            (group_rewards[replacement] == selected_rewards[0]).item()
+                        ):
+                            replacement = group_rewards.argmax()
+                        selected_local[-1] = replacement.to(selected_local.device)
 
                 # Map back to global indices
-                selected_indices.extend([group_valid_indices[idx] for idx in selected_local])
+                selected_indices.extend(
+                    [group_valid_indices[idx] for idx in selected_local]
+                )
             else:
                 # Use all valid samples (no oversampling or group size <= target)
                 selected_indices.extend(group_valid_indices)
@@ -507,7 +810,9 @@ class PPOBatchFilter:
                 selected_group_uids.add(uid)
 
         # Convert to tensor
-        selected_indices = torch.tensor(selected_indices, dtype=torch.long, device=device)
+        selected_indices = torch.tensor(
+            selected_indices, dtype=torch.long, device=device
+        )
 
         # ========== Stage 4: Compile Metrics ==========
 
@@ -519,20 +824,31 @@ class PPOBatchFilter:
         # expected_batch_size = rollout.n * train_batch_size
         if self.config.target_num_groups is not None:
             # target_num_groups is essentially train_batch_size
-            expected_sample_count = self.config.target_group_size * self.config.target_num_groups
+            expected_sample_count = (
+                self.config.target_group_size * self.config.target_num_groups
+            )
         else:
             # No target specified, can't determine expectation
             expected_sample_count = None
 
         if selected_sample_count == 0:
-            logger.error("CRITICAL: No samples selected! Batch is empty. Check filtering criteria.")
+            logger.error(
+                "CRITICAL: No samples selected! Batch is empty. Check filtering criteria."
+            )
             logger.error("This batch will be skipped by ray_trainer!")
-            metrics['batch/critical_empty_batch'] = 1
-        elif expected_sample_count is not None and selected_sample_count < expected_sample_count:
+            metrics["batch/critical_empty_batch"] = 1
+        elif (
+            expected_sample_count is not None
+            and selected_sample_count < expected_sample_count
+        ):
             # Calculate how many times samples would need to be repeated
-            repeat_factor = (expected_sample_count + selected_sample_count - 1) // selected_sample_count
+            repeat_factor = (
+                expected_sample_count + selected_sample_count - 1
+            ) // selected_sample_count
 
-            if selected_sample_count < expected_sample_count * 0.5:  # Less than 50% of expected
+            if (
+                selected_sample_count < expected_sample_count * 0.5
+            ):  # Less than 50% of expected
                 logger.warning(
                     f"SEVERE: Very low batch size: {selected_sample_count} samples selected "
                     f"(expected {expected_sample_count} = {self.config.target_group_size} * {self.config.target_num_groups}). "
@@ -541,37 +857,47 @@ class PPOBatchFilter:
                     f"Ray_trainer will skip this batch (rejection_sample=True by default). "
                     f"Would need {repeat_factor}x repetition if rejection_sample=False."
                 )
-                metrics['batch/severe_low_batch_size'] = 1
+                metrics["batch/severe_low_batch_size"] = 1
             else:
                 logger.warning(
                     f"Low batch size: {selected_sample_count} samples selected "
                     f"(expected {expected_sample_count}). "
                     f"Ray_trainer will skip this batch (rejection_sample=True by default)."
                 )
-                metrics['batch/low_batch_size_warning'] = 1
+                metrics["batch/low_batch_size_warning"] = 1
 
-            metrics['batch/batch_size_ratio'] = selected_sample_count / expected_sample_count
-            metrics['batch/expected_repeat_factor'] = repeat_factor
+            metrics["batch/batch_size_ratio"] = (
+                selected_sample_count / expected_sample_count
+            )
+            metrics["batch/expected_repeat_factor"] = repeat_factor
 
         metrics.update(
             {
-                'batch/total_samples_generated': total_samples,
-                'batch/total_samples_selected': selected_sample_count,
-                'batch/expected_samples': expected_sample_count if expected_sample_count is not None else 0,
-                'batch/selection_rate': selected_sample_count / total_samples if total_samples > 0 else 0,
-                'batch/complete_groups_selected': complete_groups_count,
-                'batch/poor_groups_rejected': rejected_poor_groups_count,
-                'batch/single_sample_groups_rejected': rejected_single_groups_count,
-                'batch/avg_group_size': (
-                    selected_sample_count / selected_group_count if selected_group_count > 0 else 0
+                "batch/total_samples_generated": total_samples,
+                "batch/total_samples_selected": selected_sample_count,
+                "batch/expected_samples": expected_sample_count
+                if expected_sample_count is not None
+                else 0,
+                "batch/selection_rate": selected_sample_count / total_samples
+                if total_samples > 0
+                else 0,
+                "batch/complete_groups_selected": complete_groups_count,
+                "batch/poor_groups_rejected": rejected_poor_groups_count,
+                "batch/single_sample_groups_rejected": rejected_single_groups_count,
+                "batch/avg_group_size": (
+                    selected_sample_count / selected_group_count
+                    if selected_group_count > 0
+                    else 0
                 ),
-                'batch/selected_groups': selected_group_count,
+                "batch/selected_groups": selected_group_count,
+                "batch/mixed_selection_repairs": mixed_selection_repairs,
+                "batch/stage_selection_repairs": stage_selection_repairs,
             }
         )
 
         # ========== Stage 5: Track Per-Prompt Statistics for Dynamic Batch Sampler ==========
-        if 'prompt_index' in batch_data:
-            prompt_indices = batch_data['prompt_index']
+        if "prompt_index" in batch_data:
+            prompt_indices = batch_data["prompt_index"]
             prompt_filter_stats = {}
 
             # Build a mapping from UID to prompt_index
@@ -586,22 +912,32 @@ class PPOBatchFilter:
             unique_prompt_indices = np.unique(prompt_indices).tolist()
             for prompt_idx in unique_prompt_indices:
                 # Count UIDs (groups) that belong to this prompt
-                prompt_uids_before = [uid for uid in unique_uids if uid_to_prompt.get(uid) == prompt_idx]
+                prompt_uids_before = [
+                    uid for uid in unique_uids if uid_to_prompt.get(uid) == prompt_idx
+                ]
 
                 # Count how many of these UIDs survived filtering (even if later dropped during selection)
-                prompt_uids_valid = [uid for uid in valid_group_uids if uid_to_prompt.get(uid) == prompt_idx]
+                prompt_uids_valid = [
+                    uid
+                    for uid in valid_group_uids
+                    if uid_to_prompt.get(uid) == prompt_idx
+                ]
 
                 # Track how many valid UIDs were ultimately selected for training
-                prompt_uids_selected = [uid for uid in selected_group_uids if uid_to_prompt.get(uid) == prompt_idx]
+                prompt_uids_selected = [
+                    uid
+                    for uid in selected_group_uids
+                    if uid_to_prompt.get(uid) == prompt_idx
+                ]
 
                 prompt_filter_stats[prompt_idx] = {
-                    'before': len(prompt_uids_before),
-                    'after': len(prompt_uids_valid),
-                    'selected': len(prompt_uids_selected),
+                    "before": len(prompt_uids_before),
+                    "after": len(prompt_uids_valid),
+                    "selected": len(prompt_uids_selected),
                 }
 
             # Expose raw prompt-level stats for downstream consumers (dynamic batch sampler)
-            metrics['prompt_filter_stats'] = prompt_filter_stats
+            metrics["prompt_filter_stats"] = prompt_filter_stats
 
         self.metrics = metrics
 
@@ -618,7 +954,9 @@ class PPOBatchFilter:
                     filtered_batch[key] = tensor
             return filtered_batch, metrics
 
-    def _select_samples(self, rewards: torch.Tensor, lengths: torch.Tensor, target_n: int) -> torch.Tensor:
+    def _select_samples(
+        self, rewards: torch.Tensor, lengths: torch.Tensor, target_n: int
+    ) -> torch.Tensor:
         """
         Select samples within a group using the configured strategy.
 
@@ -650,13 +988,15 @@ class PPOBatchFilter:
             AssertionError: If inputs are inconsistent or invalid
         """
         n_samples = len(rewards)
-        assert len(rewards) == len(
-            lengths
-        ), f"Rewards and lengths must have same length: {len(rewards)} vs {len(lengths)}"
-        assert target_n > 0, f"Target number of samples must be positive, got {target_n}"
-        assert (
-            n_samples > target_n
-        ), f"n_samples ({n_samples}) must be > target_n ({target_n}), caller should check this"
+        assert len(rewards) == len(lengths), (
+            f"Rewards and lengths must have same length: {len(rewards)} vs {len(lengths)}"
+        )
+        assert target_n > 0, (
+            f"Target number of samples must be positive, got {target_n}"
+        )
+        assert n_samples > target_n, (
+            f"n_samples ({n_samples}) must be > target_n ({target_n}), caller should check this"
+        )
 
         strategy = self.config.sample_selection_strategy
 
@@ -700,7 +1040,9 @@ class PPOBatchFilter:
                 n_positive = round(target_n * positive_ratio)
 
                 # Ensure we don't exceed target_n and handle edge cases
-                n_positive = max(1, min(n_positive, target_n - 1))  # At least 1, at most target_n - 1
+                n_positive = max(
+                    1, min(n_positive, target_n - 1)
+                )  # At least 1, at most target_n - 1
                 n_negative = target_n - n_positive
 
                 # Ensure minority class gets at least 1 sample if available
@@ -728,11 +1070,19 @@ class PPOBatchFilter:
                     # Select best positive by efficiency
                     if deterministic:
                         sorted_idx = torch.argsort(positive_efficiency, descending=True)
-                        selected.extend(positive_indices[sorted_idx[:n_positive]].tolist())
+                        selected.extend(
+                            positive_indices[sorted_idx[:n_positive]].tolist()
+                        )
                     else:
                         # Stochastic selection
-                        scores = positive_efficiency - positive_efficiency.min() + epsilon
-                        selected.extend(self._stochastic_sample(scores, n_positive, positive_indices))
+                        scores = (
+                            positive_efficiency - positive_efficiency.min() + epsilon
+                        )
+                        selected.extend(
+                            self._stochastic_sample(
+                                scores, n_positive, positive_indices
+                            )
+                        )
 
             # Handle negative samples
             if n_negative > 0 and len(negative_indices) > 0:
@@ -746,21 +1096,31 @@ class PPOBatchFilter:
                     # Select shortest negative samples
                     if deterministic:
                         sorted_idx = torch.argsort(negative_lengths)
-                        selected.extend(negative_indices[sorted_idx[:n_negative]].tolist())
+                        selected.extend(
+                            negative_indices[sorted_idx[:n_negative]].tolist()
+                        )
                     else:
                         # Stochastic selection by inverse length
                         inverse_lengths = 1.0 / (negative_lengths + epsilon)
                         weights = inverse_lengths / inverse_lengths.sum()
                         # Normalize for softmax (convert probabilities to logits)
                         log_weights = torch.log(weights + epsilon)
-                        selected.extend(self._stochastic_sample(log_weights, n_negative, negative_indices))
+                        selected.extend(
+                            self._stochastic_sample(
+                                log_weights, n_negative, negative_indices
+                            )
+                        )
 
             return torch.tensor(selected)
 
-    def _stochastic_sample(self, weights: torch.Tensor, n_samples: int, indices: torch.Tensor) -> List[int]:
+    def _stochastic_sample(
+        self, weights: torch.Tensor, n_samples: int, indices: torch.Tensor
+    ) -> List[int]:
         """Helper method for stochastic sampling based on weights."""
         probs = F.softmax(weights, dim=0)
-        sampled_idx = torch.multinomial(probs, n_samples, replacement=False, generator=self._generator)
+        sampled_idx = torch.multinomial(
+            probs, n_samples, replacement=False, generator=self._generator
+        )
         return indices[sampled_idx].tolist()
 
     def get_metrics(self) -> Dict[str, float]:

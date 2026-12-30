@@ -193,6 +193,10 @@ algorithm:
                                  # Effect: Higher weight to lower-variance prompt groups
                                  # Works with: gae, grpo, rloo, optimal_baseline, etc.
 
+  # Fail closed for correctness-gated RLOO: unsuccessful responses may retain
+  # negative advantages, but can never become positive relative to worse failures.
+  clamp_non_success_positive_advantages: False
+
   # Rollout Correction (replaces legacy tis_imp_ratio_cap)
   rollout_is: null # "token", "turn", "sequence", or "null" (disabled)
   rollout_is_kwargs: {'upper': 2.0} # upper: float
@@ -337,6 +341,22 @@ trainer:
 # Based on "Rejection Sampling is All You Need for Systematic Inference-Training Mismatch"
 rejection_sampling:
   enable_two_gate_filter: false  # Enable the two-gate filtering system (disabled by default)
+  # Repeat rollout generation until every prompt has a complete trainable
+  # contrast group. By default this means clean/non-clean;
+  # allow_stage_progress_mixed_groups also admits validated stage-progress
+  # contrast. Unsolved batches move to a deferred queue after the retry limit.
+  retry_same_prompt_until_clean_correct: false
+  max_retry_batches_per_prompt: 8
+  hard_prompt_retry_interval_steps: 50
+  retry_hard_prompts: true
+  # Require every selected rollout group to contain at least one clean-correct
+  # response and at least one non-correct response, unless the explicit
+  # stage-progress relaxation below admits the group.
+  require_clean_correct_mixed_groups: false
+  # Relax the gate for StageSpec training: a no-clean group may update only
+  # when it contains validated, non-zero stage progress and a lower-progress
+  # contrast. This remains opt-in and preserves the legacy gate by default.
+  allow_stage_progress_mixed_groups: false
 
   # Gate 1: Systematic Bias Check
   # Detects sequences with excessive accumulated bias from BFloat16 precision loss

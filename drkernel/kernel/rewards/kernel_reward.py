@@ -22,6 +22,9 @@ import logging
 import re
 from typing import Dict, Any
 from kernel.rewards.reward_client import KernelRewardClient
+from kernel.kernel_response_protocol import (
+    extract_kernel_code as extract_protocol_kernel_code,
+)
 
 
 # 全局客户端实例与其配置，复用连接且在配置变更时重建
@@ -70,26 +73,7 @@ def extract_kernel_code(solution_str: str) -> str:
     Returns:
         提取的内核代码
     """
-    # 查找内核实现标记
-    patterns = [
-        r"# Kernel Implementation\s*\n(.*?)(?=# End|$)",
-        r"```python\s*# Kernel\s*\n(.*?)```",
-        r"# Your implementation:\s*\n(.*?)(?=# End|$)",
-        r"# Generated kernel:\s*\n(.*?)(?=# End|$)",
-    ]
-    
-    for pattern in patterns:
-        match = re.search(pattern, solution_str, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-    
-    # 如果没有找到特定标记，尝试提取最后一个代码块
-    code_blocks = re.findall(r"```(?:\w+)?\s*\n?(.*?)```", solution_str, re.DOTALL)
-    if code_blocks:
-        return code_blocks[-1].strip()
-    
-    # 回退：假设整个响应就是内核代码
-    return solution_str
+    return extract_protocol_kernel_code(solution_str)
 
 def compute_kernel_reward_batch(solution_strs: list, ground_truths: list, entry_points: str, **kwargs) -> list:
     """
@@ -123,10 +107,21 @@ def compute_kernel_reward_batch(solution_strs: list, ground_truths: list, entry_
 
         num_perf_trials = getattr(reward_config, "num_perf_trials")
         num_correct_trials = getattr(reward_config, "num_correct_trials")
+        run_performance = bool(getattr(reward_config, "run_performance", True))
         enable_profiling = getattr(reward_config, "enable_profiling")
+        # same_gpu_mode: suppress profiling during generation to avoid GPU contention.
+        # Bypass with _force_profiling=True (used per-turn in multi-turn agent loop
+        # so the LLM gets speedup feedback, and by the post-batch deferred profiling pass).
+        # _deferred_profiling kept as backward-compatible alias.
+        same_gpu_mode = getattr(reward_config, "same_gpu_mode", False)
+        force_profiling = kwargs.get("_force_profiling", False) or kwargs.get("_deferred_profiling", False)
+        if same_gpu_mode and not force_profiling:
+            enable_profiling = False
         verbose_errors = getattr(reward_config, "verbose_errors")
         detect_decoy_kernel = getattr(reward_config, "detect_decoy_kernel")
         reference_backend = getattr(reward_config, "reference_backend")
+        enable_ncu_profiling = getattr(reward_config, "enable_ncu_profiling", False)
+        ncu_metrics = getattr(reward_config, "ncu_metrics", None)
         
         for i, solution_str in enumerate(solution_strs):
             # reference_code = extract_reference_code(solution_str)
@@ -150,10 +145,13 @@ def compute_kernel_reward_batch(solution_strs: list, ground_truths: list, entry_
                 "task_timeout_in_client": task_timeout_in_client,
                 "num_correct_trials": num_correct_trials,
                 "num_perf_trials": num_perf_trials,
+                "run_performance": run_performance,
                 "enable_profiling": enable_profiling,
                 "verbose_errors": verbose_errors,
                 "detect_decoy_kernel": detect_decoy_kernel,
                 "reference_backend": reference_backend,
+                "enable_ncu_profiling": enable_ncu_profiling,
+                "ncu_metrics": ncu_metrics,
             })
         
         # 同步调用异步函数

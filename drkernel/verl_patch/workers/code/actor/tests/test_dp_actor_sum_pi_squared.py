@@ -33,6 +33,22 @@ import torch.nn as nn
 from verl_patch.utils.torch_functional import compute_sum_pi_squared_from_logits
 
 
+@pytest.mark.parametrize(
+    ("entropy_coeff", "entropy_clip_rate", "compute_entropy_diagnostics", "expected"),
+    [
+        (0.0, 0.0, False, False),
+        (0.001, 0.0, False, True),
+        (0.0, 0.1, False, True),
+        (0.0, 0.0, True, True),
+        (0.001, 0.1, True, True),
+    ],
+)
+def test_should_calculate_entropy(entropy_coeff, entropy_clip_rate, compute_entropy_diagnostics, expected):
+    from verl_patch.workers.code.actor.dp_actor import _should_calculate_entropy
+
+    assert _should_calculate_entropy(entropy_coeff, entropy_clip_rate, compute_entropy_diagnostics) is expected
+
+
 def test_sum_pi_squared_computation():
     """Test the mathematical correctness of sum_pi_squared computation."""
     # Create test logits

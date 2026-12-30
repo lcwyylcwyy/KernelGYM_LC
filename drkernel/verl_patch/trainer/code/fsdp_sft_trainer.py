@@ -470,6 +470,37 @@ class FSDPSFTTrainer:
             os.makedirs(path, exist_ok=True)
             self.model.save_pretrained(path, state_dict=state_dict)
             self.tokenizer.save_pretrained(path)
+            # resume manifest: record step + current LR + hyperparams so an approximate
+            # resume can continue from the latest ckpt after a hang (this trainer does NOT
+            # save optimizer/scheduler state, so LR must be re-derived on relaunch).
+            try:
+                import json as _json
+
+                _spe = getattr(self, "steps_per_epoch", 0) or 0
+                _cur_lr = self.lr_scheduler.get_last_lr()[0] if hasattr(self, "lr_scheduler") else None
+                _manifest = {
+                    "step": int(step),
+                    "lr": float(_cur_lr) if _cur_lr is not None else None,
+                    "steps_per_epoch": _spe,
+                    "epoch_float": (step / _spe) if _spe else None,
+                    "total_training_steps": getattr(self, "total_training_steps", None),
+                    "base_lr": float(self.config.optim.lr),
+                    "warmup_steps_ratio": float(self.config.optim.warmup_steps_ratio),
+                    "lr_scheduler": self.config.optim.get("lr_scheduler", "cosine"),
+                    "total_epochs": int(self.config.trainer.total_epochs),
+                    "train_files": self.config.data.train_files,
+                    "train_batch_size": int(self.config.data.train_batch_size),
+                    "max_length": int(self.config.data.max_length),
+                    "sp_size": int(self.config.ulysses_sequence_parallel_size),
+                    "start_model": self.config.model.partial_pretrain,
+                }
+                with open(os.path.join(path, "resume_manifest.json"), "w") as _f:
+                    _json.dump(_manifest, _f, indent=2)
+                # also mirror to <ckpt_root>/latest_resume_manifest.json for one-glance recovery
+                with open(os.path.join(self.config.trainer.default_local_dir, "latest_resume_manifest.json"), "w") as _f:
+                    _json.dump(_manifest, _f, indent=2)
+            except Exception as _e:  # manifest is best-effort; never block a save
+                print(f"[resume_manifest] skipped: {_e}")
             if self.config.trainer.default_hdfs_dir:
                 hdfs_io.makedirs(self.config.trainer.default_hdfs_dir, exist_ok=True)
                 hdfs_io.copy(src=path, dst=self.config.trainer.default_hdfs_dir, dirs_exist_ok=True)
@@ -518,33 +549,36 @@ class FSDPSFTTrainer:
 
                 # for early exit validation
                 if global_step >= self.total_training_steps:
-                    # Perform final validation
-                    val_losses = []
-                    for val_data in self.val_dataloader:
-                        val_data = TensorDict(val_data, batch_size=self.config.data.micro_batch_size_per_gpu).cuda()
-                        val_loss = self.validation_step(val_data)
-                        val_losses.append(val_loss)
-                    if rank == 0:
-                        avg_val_loss = torch.mean(torch.stack(val_losses))
-                        metric = {"val/loss": avg_val_loss.detach().item()}
-                        tracking.log(data=metric, step=global_step)
-                    torch.distributed.barrier()
+                    # Perform final validation (skippable, same rationale as epoch-end val)
+                    if not self.config.trainer.get("skip_val", False):
+                        val_losses = []
+                        for val_data in self.val_dataloader:
+                            val_data = TensorDict(val_data, batch_size=self.config.data.micro_batch_size_per_gpu).cuda()
+                            val_loss = self.validation_step(val_data)
+                            val_losses.append(val_loss)
+                        if rank == 0:
+                            avg_val_loss = torch.mean(torch.stack(val_losses))
+                            metric = {"val/loss": avg_val_loss.detach().item()}
+                            tracking.log(data=metric, step=global_step)
+                        torch.distributed.barrier()
 
                     # Save final checkpoint
                     self.save_checkpoint(step=global_step)
                     return
 
-            # validation
-            val_losses = []
-            for data in self.val_dataloader:
-                data = TensorDict(data, batch_size=self.config.data.micro_batch_size_per_gpu).cuda()
-                val_loss = self.validation_step(data)
-                val_losses.append(val_loss)
-            if rank == 0:
-                val_loss = torch.mean(torch.stack(val_losses))
-                metric = {"val/loss": val_loss.detach().item()}
-                tracking.log(data=metric, step=global_step)
-            torch.distributed.barrier()
+            # validation (epoch end) — skippable: the full-val pass over the val set runs a
+            # per-batch NCCL all_reduce and is the observed hang path at an epoch boundary.
+            if not self.config.trainer.get("skip_val", False):
+                val_losses = []
+                for data in self.val_dataloader:
+                    data = TensorDict(data, batch_size=self.config.data.micro_batch_size_per_gpu).cuda()
+                    val_loss = self.validation_step(data)
+                    val_losses.append(val_loss)
+                if rank == 0:
+                    val_loss = torch.mean(torch.stack(val_losses))
+                    metric = {"val/loss": val_loss.detach().item()}
+                    tracking.log(data=metric, step=global_step)
+                torch.distributed.barrier()
 
             # save checkpoint
             self.save_checkpoint(step=global_step)

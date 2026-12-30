@@ -275,12 +275,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     ):
         from torch import optim
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
-        from transformers import (
-            AutoConfig,
-            AutoModel,
-            AutoModelForCausalLM,
-            AutoModelForVision2Seq,
-        )
+        from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
+
+        try:
+            from transformers import AutoModelForVision2Seq
+        except ImportError:
+            from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
         from verl.utils.model import (
             get_generation_config,
             print_model_size,
@@ -399,6 +399,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 use_fused_kernels=use_fused_kernels,
                 fused_kernels_backend=fused_kernels_backend,
             )
+            if use_remove_padding:
+                from verl_patch.monkey_patch.qwen3_5_packed import apply_qwen3_5_packed_patch
+
+                if apply_qwen3_5_packed_patch(actor_module):
+                    print("Applied VERL v0.9-compatible Qwen3.5 packed sequence patch")
 
             # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
             actor_module.to(torch_dtype)
@@ -862,14 +867,25 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
         with self.ulysses_sharding_manager:
             with adapter_ctx:
-                # Actor returns tuple: (log_probs, entropys, sum_pi_squared)
-                # sum_pi_squared is None when not requested
+                entropy_coeff = self.config.actor.entropy_coeff
+                entropy_clip_rate = self.config.actor.get('entropy_clip_rate', 0.0)
+                calculate_entropy = (
+                    entropy_coeff != 0
+                    or entropy_clip_rate > 0
+                    or self.config.actor.get('compute_old_log_prob_entropy', False)
+                )
+
+                # Actor returns tuple: (log_probs, entropys, sum_pi_squared).
                 log_probs, entropys, sum_pi_squared = self.actor.compute_log_prob(
-                    data=data, calculate_entropy=True, compute_sum_pi_squared=compute_sum_pi_squared
+                    data=data,
+                    calculate_entropy=calculate_entropy,
+                    compute_sum_pi_squared=compute_sum_pi_squared,
                 )
 
                 # Build DataProto with available tensors
-                tensors = {"old_log_probs": log_probs, "entropys": entropys}
+                tensors = {"old_log_probs": log_probs}
+                if entropys is not None:
+                    tensors["entropys"] = entropys
                 if sum_pi_squared is not None:
                     tensors["sum_pi_squared"] = sum_pi_squared
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+import os
+from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -21,14 +22,28 @@ def time_execution_with_cuda_event(
     verbose: bool = True,
     device: torch.device = None,
     enable_profiling: bool = False,
+    inputs_factory: Callable[[], tuple[Any, ...] | list[Any]] | None = None,
 ) -> Tuple[List[float], Dict[str, Any]]:
     if device is None:
         if verbose:
             print(f"Using current device: {torch.cuda.current_device()}")
         device = torch.cuda.current_device()
 
+    def _call_args() -> tuple[Any, ...]:
+        if inputs_factory is None:
+            return args
+        fresh_args = inputs_factory()
+        if isinstance(fresh_args, tuple):
+            return fresh_args
+        if isinstance(fresh_args, list):
+            return tuple(fresh_args)
+        return (fresh_args,)
+
     for _ in range(num_warmup):
-        kernel_fn(*args)
+        current_args = _call_args()
+        if inputs_factory is not None:
+            torch.cuda.synchronize(device=device)
+        kernel_fn(*current_args)
         torch.cuda.synchronize(device=device)
 
     print(
@@ -39,9 +54,12 @@ def time_execution_with_cuda_event(
     for trial in range(num_trials):
         start_event = torch.cuda.Event(enable_timing=True)
         end_event = torch.cuda.Event(enable_timing=True)
+        current_args = _call_args()
+        if inputs_factory is not None:
+            torch.cuda.synchronize(device=device)
 
         start_event.record()
-        kernel_fn(*args)
+        kernel_fn(*current_args)
         end_event.record()
 
         torch.cuda.synchronize(device=device)
@@ -63,7 +81,10 @@ def time_execution_with_cuda_event(
 
             with profiling_context(True) as prof:
                 for _ in range(num_profiling_trials):
-                    kernel_fn(*args)
+                    current_args = _call_args()
+                    if inputs_factory is not None:
+                        torch.cuda.synchronize(device=device)
+                    kernel_fn(*current_args)
                 torch.cuda.synchronize(device=device)
 
             profiling_metrics = extract_profiling_metrics(prof)
@@ -117,6 +138,8 @@ def run_profiling_only(
 def get_timing_stats(elapsed_times: List[float], device: torch.device = None) -> dict:
     stats = {
         "mean": float(f"{np.mean(elapsed_times):.3g}"),
+        # 5 significant digits: the speedup bonus has a 1.05x dead band; 3 digits adds ~0.5% rounding noise
+        "median": float(f"{np.median(elapsed_times):.5g}"),
         "std": float(f"{np.std(elapsed_times):.3g}"),
         "min": float(f"{np.min(elapsed_times):.3g}"),
         "max": float(f"{np.max(elapsed_times):.3g}"),
@@ -128,3 +151,15 @@ def get_timing_stats(elapsed_times: List[float], device: torch.device = None) ->
         stats["device"] = str(device)
 
     return stats
+
+
+def pick_runtime(stats: Dict[str, Any]) -> float:
+    """Runtime used for speedup: KERNELGYM_TIMING_STAT=mean (default, unchanged) or median.
+
+    The median is robust to the occasional slow trial (clock change, a competing process on the
+    host), which matters for a 1.05x dead band measured on a MIG slice.
+    """
+    name = os.environ.get("KERNELGYM_TIMING_STAT", "mean").strip().lower()
+    if name not in ("mean", "median"):
+        name = "mean"
+    return stats.get(name, stats["mean"])

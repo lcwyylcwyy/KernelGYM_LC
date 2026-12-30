@@ -7,7 +7,19 @@ per_turn_prompts:
     history_mode: all
     skip_env: 0.0
     response_truncation: python_code, answer_code
-    template: null
+    template: |
+      The response-format requirement below overrides any earlier request for Markdown code blocks.
+      Return exactly one response with these three sections, in this order, with each tag appearing once:
+      <idea>
+      A concise, visible optimization plan. Do not include hidden chain-of-thought.
+      </idea>
+      <kernel>
+      Complete executable Python source defining `ModelNew`.
+      </kernel>
+      <summary>
+      A short result summary, or leave this section empty.
+      </summary>
+      Do not use Markdown code fences. Put all Python source, and only Python source, inside <kernel>.
   - name: tool_response
     condition: "make_up_tool_response == True"
     history_mode: all
@@ -21,4 +33,14 @@ per_turn_prompts:
       Server feedback (status/metrics/errors):
       {feedback}
 
-      Return an improved Triton implementation named `ModelNew` as a single ```python``` block. Let's think step by step.
+      Return exactly one improved implementation with these three sections, in this order, with each tag appearing once:
+      <idea>
+      A concise, visible optimization plan based on the feedback. Do not include hidden chain-of-thought.
+      </idea>
+      <kernel>
+      Complete executable Python source defining `ModelNew`.
+      </kernel>
+      <summary>
+      A short result summary, or leave this section empty.
+      </summary>
+      Do not use Markdown code fences. Put all Python source, and only Python source, inside <kernel>.

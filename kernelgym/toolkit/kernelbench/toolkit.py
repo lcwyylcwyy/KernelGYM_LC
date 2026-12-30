@@ -19,6 +19,7 @@ from kernelgym.schema import (
 from kernelgym.toolkit.validation import validate_code
 from kernelgym.toolkit.kernelbench.exec_types import set_seed
 from kernelgym.toolkit.kernelbench import pipeline as kernelbench_pipeline
+from kernelgym.toolkit.kernelbench.bn_training_policy import training_probe_requested
 
 from ..base import Toolkit
 
@@ -30,6 +31,26 @@ class KernelBenchToolkit(Toolkit):
 
     def __init__(self) -> None:
         pass
+
+    def prepare_task(self, task: Dict[str, Any], backend=None) -> Dict[str, Any] | None:
+        """Perform deterministic CPU-only kernel compilation before GPU admission."""
+        task_type = task.get("task_type", "evaluation")
+        if backend is None or task_type not in {"evaluation", "kernel_evaluation"}:
+            return None
+
+        if task_type == "evaluation":
+            parsed_task = EvaluationTask.from_dict(task)
+        else:
+            parsed_task = KernelEvaluationTask.from_dict(task)
+
+        artifact = backend.compile(
+            parsed_task.kernel_code,
+            device=torch.device(parsed_task.device),
+            backend=parsed_task.backend,
+            entry_point=f"{parsed_task.entry_point}New",
+            build_dir=None,
+        )
+        return {"kernel_artifact": artifact}
 
     def _resolve_eval_flags(self, task: Any) -> tuple[bool, bool, bool]:
         run_correctness = task.run_correctness
@@ -52,8 +73,14 @@ class KernelBenchToolkit(Toolkit):
 
     def evaluate(self, task: Dict[str, Any], backend=None, **kwargs: Any) -> Dict[str, Any]:
         task_type = task.get("task_type", "evaluation")
+        prepared = kwargs.get("prepared") or {}
+        kernel_artifact = prepared.get("kernel_artifact")
         if task_type == "evaluation":
-            result = self.evaluate_kernel(EvaluationTask.from_dict(task), backend_adapter=backend)
+            result = self.evaluate_kernel(
+                EvaluationTask.from_dict(task),
+                backend_adapter=backend,
+                precompiled_artifact=kernel_artifact,
+            )
         elif task_type == "reference_timing":
             result = self.evaluate_reference_timing(
                 ReferenceTimingTask.from_dict(task),
@@ -64,14 +91,28 @@ class KernelBenchToolkit(Toolkit):
                 KernelEvaluationTask.from_dict(task),
                 verbose_errors=task.get("verbose_errors", True),
                 enable_profiling=task.get("enable_profiling", settings.enable_profiling),
+                enable_ncu_profiling=task.get(
+                    "enable_ncu_profiling",
+                    settings.enable_ncu_profiling,
+                ),
+                enable_nsys_profiling=task.get(
+                    "enable_nsys_profiling",
+                    getattr(settings, "enable_nsys_profiling", False),
+                ),
                 backend_adapter=backend,
+                precompiled_artifact=kernel_artifact,
             )
         else:
             raise ValueError(f"Unknown task_type: {task_type}")
 
         return result.to_dict()
 
-    def evaluate_kernel(self, task: EvaluationTask, backend_adapter=None) -> EvaluationResult:
+    def evaluate_kernel(
+        self,
+        task: EvaluationTask,
+        backend_adapter=None,
+        precompiled_artifact: Dict[str, Any] | None = None,
+    ) -> EvaluationResult:
         device = torch.device(task.device)
 
         ref_valid, ref_error = validate_code(task.reference_code, task.entry_point)
@@ -108,7 +149,8 @@ class KernelBenchToolkit(Toolkit):
             )
 
         try:
-            set_seed(42)
+            seed_num = task.seed_num if getattr(task, "seed_num", None) is not None else 42
+            set_seed(seed_num)
 
             run_correctness, enable_triton_detection, measure_performance = self._resolve_eval_flags(task)
             num_correct_trials = task.num_correct_trials if run_correctness else 0
@@ -116,10 +158,19 @@ class KernelBenchToolkit(Toolkit):
             enable_profiling = task.enable_profiling
             if enable_profiling is None:
                 enable_profiling = settings.enable_profiling
+            enable_ncu_profiling = task.enable_ncu_profiling
+            if enable_ncu_profiling is None:
+                enable_ncu_profiling = settings.enable_ncu_profiling
+            enable_nsys_profiling = getattr(task, "enable_nsys_profiling", None)
+            if enable_nsys_profiling is None:
+                enable_nsys_profiling = getattr(
+                    settings, "enable_nsys_profiling", False
+                )
 
             result = kernelbench_pipeline.eval_kernel_against_ref(
                 original_model_src=task.reference_code,
                 custom_model_src=task.kernel_code,
+                seed_num=seed_num,
                 num_correct_trials=num_correct_trials,
                 num_perf_trials=task.num_perf_trials,
                 measure_performance=measure_performance,
@@ -128,8 +179,15 @@ class KernelBenchToolkit(Toolkit):
                 backend=task.backend,
                 entry_point=task.entry_point,
                 enable_profiling=bool(enable_profiling),
+                enable_ncu_profiling=bool(enable_ncu_profiling),
+                ncu_metrics=task.ncu_metrics or settings.ncu_metrics,
+                enable_nsys_profiling=bool(enable_nsys_profiling),
                 enable_triton_detection=enable_triton_detection,
                 backend_adapter=backend_adapter,
+                fresh_performance_inputs=bool(task.fresh_performance_inputs),
+                precompiled_artifact=precompiled_artifact,
+                bn_input_probe=task.bn_input_probe and not task.is_valid,
+                stage_write_credit=task.stage_write_credit and not task.is_valid,
             )
 
             if not run_correctness:
@@ -139,11 +197,13 @@ class KernelBenchToolkit(Toolkit):
 
             reference_runtime = kernelbench_pipeline.eval_reference_only(
                 original_model_src=task.reference_code,
+                seed_num=seed_num,
                 num_perf_trials=task.num_perf_trials,
                 verbose=False,
                 device=device,
                 entry_point=task.entry_point,
                 backend_adapter=backend_adapter,
+                fresh_performance_inputs=bool(task.fresh_performance_inputs),
             ).runtime
 
             if result.metadata is None:
@@ -153,8 +213,10 @@ class KernelBenchToolkit(Toolkit):
                     "device": str(device),
                     "gpu_name": torch.cuda.get_device_name(device),
                     "backend": task.backend,
-                    "num_correct_trials": num_correct_trials,
+                    "num_correct_trials": num_correct_trials + int(result.metadata.get("bn_probe_status") == "applied"),
                     "num_perf_trials": task.num_perf_trials,
+                    "seed_num": seed_num,
+                    "fresh_performance_inputs": bool(task.fresh_performance_inputs),
                 }
             )
 
@@ -196,7 +258,8 @@ class KernelBenchToolkit(Toolkit):
             )
 
         try:
-            set_seed(42)
+            seed_num = task.seed_num if getattr(task, "seed_num", None) is not None else 42
+            set_seed(seed_num)
 
             if task.reference_backend:
                 print(
@@ -205,12 +268,16 @@ class KernelBenchToolkit(Toolkit):
 
             ref_exec_result = kernelbench_pipeline.eval_reference_only(
                 original_model_src=task.reference_code,
+                seed_num=seed_num,
                 num_perf_trials=task.num_perf_trials,
                 verbose=False,
                 device=device,
                 entry_point=task.entry_point,
                 reference_backend=task.reference_backend,
+                return_reference_triton=task.return_reference_triton,
+                reference_triton_max_chars=task.reference_triton_max_chars,
                 backend_adapter=backend_adapter,
+                fresh_performance_inputs=bool(task.fresh_performance_inputs),
             )
             reference_runtime = ref_exec_result.runtime
 
@@ -250,7 +317,10 @@ class KernelBenchToolkit(Toolkit):
         task: KernelEvaluationTask,
         verbose_errors: bool = True,
         enable_profiling: bool = False,
+        enable_ncu_profiling: bool = False,
+        enable_nsys_profiling: bool = False,
         backend_adapter=None,
+        precompiled_artifact: Dict[str, Any] | None = None,
     ) -> KernelEvaluationResult:
         device = torch.device(task.device)
 
@@ -286,14 +356,24 @@ class KernelBenchToolkit(Toolkit):
             )
 
         try:
-            set_seed(42)
+            seed_num = task.seed_num if getattr(task, "seed_num", None) is not None else 42
+            set_seed(seed_num)
 
             run_correctness, enable_triton_detection, measure_performance = self._resolve_eval_flags(task)
             num_correct_trials = task.num_correct_trials if run_correctness else 0
 
+            probe_requested = task.bn_input_probe or training_probe_requested(task)
+            # The parent already excluded validation when creating the child.
+            # Old API parents drop new schema fields but preserve resources.
+            write_credit = task.stage_write_credit or (
+                (task.resources or {}).get("stage_credit_protocol") == "sampled_write_v3"
+                and task.run_performance is False and task.run_correctness is True
+                and task.base_task_id.startswith("parallel_task_")
+            )
             result = kernelbench_pipeline.eval_kernel_against_ref(
                 original_model_src=task.reference_code,
                 custom_model_src=task.kernel_code,
+                seed_num=seed_num,
                 num_correct_trials=num_correct_trials,
                 num_perf_trials=task.num_perf_trials,
                 measure_performance=measure_performance,
@@ -302,9 +382,24 @@ class KernelBenchToolkit(Toolkit):
                 backend=task.backend,
                 entry_point=task.entry_point,
                 enable_profiling=enable_profiling,
+                enable_ncu_profiling=bool(enable_ncu_profiling),
+                ncu_metrics=task.ncu_metrics or settings.ncu_metrics,
+                enable_nsys_profiling=bool(
+                    enable_nsys_profiling
+                    if enable_nsys_profiling
+                    else getattr(task, "enable_nsys_profiling", None)
+                ),
                 enable_triton_detection=enable_triton_detection,
                 backend_adapter=backend_adapter,
+                fresh_performance_inputs=bool(task.fresh_performance_inputs),
+                precompiled_artifact=precompiled_artifact,
+                bn_input_probe=probe_requested,
+                stage_write_credit=write_credit,
             )
+            if probe_requested:
+                meta = result.metadata or {}
+                print(f"[BN-PROBE] {task.task_id} status={meta.get('bn_probe_status')} "
+                      f"trials={meta.get('correctness_trials')} stage={meta.get('stage_bn_probe_status')}")
 
             if not run_correctness:
                 if result.metadata is None:
@@ -318,7 +413,7 @@ class KernelBenchToolkit(Toolkit):
                     "device": str(device),
                     "gpu_name": torch.cuda.get_device_name(device),
                     "backend": task.backend,
-                    "num_correct_trials": num_correct_trials,
+                    "num_correct_trials": num_correct_trials + int(result.metadata.get("bn_probe_status") == "applied"),
                     "num_perf_trials": task.num_perf_trials,
                 }
             )

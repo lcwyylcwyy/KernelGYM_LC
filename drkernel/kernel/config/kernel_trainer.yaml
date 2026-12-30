@@ -1,6 +1,6 @@
 hydra:
   searchpath:
-    - file:///mnt/hstorage/GKG/framework/KernelGYM/drkernel/verl_patch/trainer/code/config
+    - pkg://verl_patch.trainer.code.config
 
 defaults:
   - ppo_trainer
@@ -15,6 +15,7 @@ reward_model:
   reward_manager: kernel
   server_url: "http://[fdbd:dccd:cdd2:2001::19d]:10458"
   reward_func_name: "calculate_reward_weighted"
+  reference_backend: null
   init_correct_weight: 0.5
   init_performance_weight: 0.5
   speedup_eps: 0.01
@@ -27,12 +28,56 @@ reward_model:
   print_status: true             # 是否打印每个评测样本的状态
   speedup_reward_upper_bound: 3.0      # 加速奖励上限
   speedup_reward_lower_bound: 0.0      # 加速奖励下限
+  turn1_audit_decoy_reward: -1.0
+  turn1_semantic_coverage_reward:
+    enable: false
+    soften_coverage_only_decoy: false
+    reward_runnable_with_coverage: false
+    coverage_base: 0.0
+    correctness_bonus: 0.0
+    correctness_base: 0.7
+    coverage_weight: 0.3
+    fusion_weight: 0.0
+    coverage_floor: 0.5
+    coverage_target: 0.9
+    fusion_target_width: 3.0
+    below_floor_reward: 0.0
+    below_floor_reward_mode: constant
+    below_floor_reward_max: 0.1
+    below_floor_reward_power: 2.0
+    missing_metadata_reward: 0.0
+    max_reward: 1.0
+  turn1_correctness_shaping_reward:
+    enable: false
+    mode: contract_value_trial
+    require_coverage_gate: true
+    max_partial_reward: 0.70
+    shape_weight: 0.20
+    contract_weight: 0.20
+    value_weight: 0.35
+    trial_weight: 0.15
+  # Online StageSpec reward. Keep shadow mode until the profiler report has
+  # been calibrated; active mode turns semantic coverage into an eligibility
+  # gate for partial correctness rather than a positive wrong-answer reward.
+  turn1_stage_correctness_reward:
+    enable: false
+    mode: shadow
+    max_partial_reward: 0.20
+    min_trials: 2
+    max_ambiguity_count: 0
+    require_reward_eligible: true
+    require_complete_trials: true
+    require_online_spec: true
+    require_coverage_gate: true
+    require_causal_audit: true
+    require_no_fallback: true
   reward_policy:
     penalties:
       penalty_score: 0.0
       compilation_fail: -0.5     # 编译失败惩罚
       correctness_fail: -0.3     # 正确性失败惩罚
       perf_degrade: -0.1         # speedup < 1.0 的惩罚
+      decoy_penalty: -1.0
   reward_weights:
     compilation: 0.3
     correctness: 0.4
@@ -43,7 +88,18 @@ reward_model:
   task_timeout_in_client: 1800  # 180 default
   num_perf_trials: 100
   num_correct_trials: 5
+  run_performance: true
   enable_profiling: true
+  enable_ncu_profiling: false
+  ncu_metrics:
+    - sm__inst_executed_pipe_fma.sum
+    - sm__inst_executed.sum
+    - sm__cycles_active.avg
+    - sm__cycles_elapsed.avg
+    - l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum
+    - l1tex__t_sector_hit_rate.pct
+    - smsp__warp_issue_stalled_barrier_per_warp_active.pct
+    - smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct
   verbose_errors: true
   coverage_reward:
     reward_type: "time_coverage"  # time_coverage: cutom_kernel_time_us / total_kernel_time_us, number_coverage: num_custom_kernel / num_total_kernels
@@ -72,7 +128,10 @@ reward_model:
     task_timeout: ${reward_model.task_timeout}
     num_perf_trials: ${reward_model.num_perf_trials}
     num_correct_trials: ${reward_model.num_correct_trials}
+    run_performance: ${reward_model.run_performance}
     enable_profiling: ${reward_model.enable_profiling}
+    enable_ncu_profiling: ${reward_model.enable_ncu_profiling}
+    ncu_metrics: ${reward_model.ncu_metrics}
     verbose_errors: ${reward_model.verbose_errors}
   # Reference caching configuration
   reference_cache:
@@ -83,7 +142,7 @@ reward_model:
 
 # Custom reward function for kernel evaluation
 custom_reward_function:
-  path: /mnt/hstorage/GKG/framework/KernelGYM/drkernel/kernel/rewards/kernel_reward.py # kernel/rewards/kernel_reward.py
+  path: /home/lingc1/NVS/KernelGYM_LC/drkernel/kernel/rewards/kernel_reward.py # kernel/rewards/kernel_reward.py
   name: compute_kernel_reward_batch
 
 # Actor rollout reference configuration
@@ -164,7 +223,7 @@ actor_rollout_ref:
       rollout_save_jsonl: null
 
       # Path to per-turn prompt config
-      prompt_config_path: /mnt/hstorage/GKG/framework/KernelGYM/drkernel/kernel/config/prompt_config/multi_turn_kernel.yaml
+      prompt_config_path: /home/lingc1/NVS/KernelGYM_LC/drkernel/kernel/config/prompt_config/multi_turn_kernel.yaml
 
       # Whether to mask loss for void turns (no tool calls) in multi-turn training
       mask_void_turn: True

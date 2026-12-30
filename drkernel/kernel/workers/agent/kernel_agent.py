@@ -1,5 +1,6 @@
 import re
 
+from kernel.kernel_response_protocol import extract_kernel_response
 from verl_patch.workers.code.agent.base_agent import BaseAgent
 from verl_patch.workers.code.agent_env.base_env import FinishReasonTypeEnum
 
@@ -72,6 +73,15 @@ class KernelAgent(BaseAgent):
         return None
 
     def _extract_python_code(self, response: str) -> str | None:
+        protocol_result = extract_kernel_response(response)
+        if protocol_result.mode in {
+            "tagged_idea_kernel_summary",
+            "tagged_notes_kernel_summary_legacy",
+        }:
+            return protocol_result.kernel_code if protocol_result.valid else None
+        if protocol_result.mode == "invalid_tagged_response":
+            return None
+
         for pattern in self.kernel_code_patterns:
             match = pattern.search(response)
             if match:
